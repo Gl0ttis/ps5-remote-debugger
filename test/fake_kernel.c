@@ -391,7 +391,7 @@ int kern_get_dbregs(int pid, int lwpid, void *buf) {
     struct fk_lwp *l = fk_find(lwpid);
     if (pid != FK_PID || !l) return -1;
     fk.n_getdbregs_kern++;
-    memcpy(buf, l->kern_dbregs, 0x40);     // as kern_dbreg.c: DR0-DR3, DR6, DR7 (0x80 layout)
+    memcpy(buf, l->kern_dbregs, 0x40);     // as kern_dbreg.c: DR0-DR3, DR6, DR7 (dr[0..7])
     return 0;
 }
 

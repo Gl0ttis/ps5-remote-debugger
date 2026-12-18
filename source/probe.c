@@ -211,16 +211,17 @@ static void probe(void) {
     say("PT_GETREGS lwp %d: rc %ld errno %d rip %#lx rsp %#lx", lwp, rrc, errno,
         (unsigned long)rip, (unsigned long)regs[20]);
 
-    uint64_t kdb[16], pdb[16];
-    memset(kdb, 0, sizeof(kdb)); memset(pdb, 0, sizeof(pdb));
+    struct ps5_dbreg kdbs, pdbs;
+    memset(&kdbs, 0, sizeof(kdbs)); memset(&pdbs, 0, sizeof(pdbs));
+    uint64_t *kdb = kdbs.dr, *pdb = pdbs.dr;
     int krc = kern_get_dbregs(pid, lwp, kdb);
     say("kern_get_dbregs: rc %d dr7 %#lx dr6 %#lx", krc, (unsigned long)kdb[7], (unsigned long)kdb[6]);
     errno = 0;
-    long prc = ptrace_getdbregs_full(lwp, pdb, true);
+    long prc = ptrace_elev(PT_GETDBREGS, lwp, &pdbs, 0);
     say("PT_GETDBREGS: rc %ld errno %d dr7 %#lx", prc, errno, (unsigned long)pdb[7]);
     if (prc == 0) {
         errno = 0;
-        long src = ptrace_setdbregs_full(lwp, pdb, true);
+        long src = ptrace_elev(PT_SETDBREGS, lwp, &pdbs, 0);
         say("PT_SETDBREGS (same values): rc %ld errno %d", src, errno);
     }
     uint8_t fx[0x340];

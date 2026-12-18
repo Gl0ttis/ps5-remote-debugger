@@ -8,11 +8,11 @@ TESTS   := dbgcore_test gdbstub_test
 
 all: $(TESTS)
 
-dbgcore_test: dbgcore_test.c fake_kernel.c fake_kernel.h ../source/dbgcore.c ../source/dbreg.c ../include/dbgcore.h $(wildcard shim/*.h)
-	$(CC) $(CFLAGS) -o $@ dbgcore_test.c ../source/dbreg.c fake_kernel.c
+dbgcore_test: dbgcore_test.c fake_kernel.c fake_kernel.h ../source/dbgcore.c ../include/dbgcore.h $(wildcard shim/*.h)
+	$(CC) $(CFLAGS) -o $@ dbgcore_test.c fake_kernel.c
 
-gdbstub_test: gdbstub_test.c fake_kernel.c fake_kernel.h ../source/gdbstub.c ../source/dbgcore.c ../source/dbreg.c ../include/dbgcore.h $(wildcard shim/*.h)
-	$(CC) $(CFLAGS) -o $@ gdbstub_test.c ../source/dbgcore.c ../source/dbreg.c fake_kernel.c
+gdbstub_test: gdbstub_test.c fake_kernel.c fake_kernel.h ../source/gdbstub.c ../source/dbgcore.c ../include/dbgcore.h $(wildcard shim/*.h)
+	$(CC) $(CFLAGS) -o $@ gdbstub_test.c ../source/dbgcore.c fake_kernel.c
 
 check: $(TESTS)
 	@for t in $(TESTS); do ./$$t || exit 1; done
