@@ -186,21 +186,6 @@ int proc_write_mem(uint32_t pid, uint64_t addr, uint64_t len, const void *buf) {
     return 1;
 }
 
-int sys_proc_vm_map(uint32_t pid, void **out_maps, int *out_count) {
-    (void)pid;
-    if (out_maps) *out_maps = NULL;
-    if (out_count) *out_count = 0;
-    return -1;
-}
-
-int proc_ptwalk_augment(uint32_t pid, struct proc_vm_map_entry *v, int v_count,
-                        struct proc_vm_map_entry **out_buf, int *out_count) {
-    (void)pid; (void)v; (void)v_count;
-    if (out_buf) *out_buf = NULL;
-    if (out_count) *out_count = 0;
-    return -1;
-}
-
 // ---- network ----
 
 // sceNetCtlInit/Term bracket every query, from several threads (the VS name

@@ -189,7 +189,7 @@ release. Merges to `main` are released by semantic-release from the
 | `source/dbgcore.c` | the debug session: ptrace, debug registers, breakpoints, stepping, detach |
 | `source/gdbstub.c` | GDB remote protocol server |
 | `source/vsremote/` | Visual Studio remote debugger server |
-| `source/platform.c`, `source/kern_dbreg.c`, `source/kernel_locked.c` | the PS5 side: privileges, process memory, kernel thread state |
+| `source/platform.c`, `source/kern_dbreg.c`, `source/vmmap.c`, `source/kernel_locked.c` | the PS5 side: privileges, process memory and memory map, kernel thread state |
 | `source/main.c` | payload entry: starts the servers, replaces an idle older copy |
 | `test/` | host tests for the debug core and the GDB stub |
 
@@ -198,8 +198,8 @@ release. Merges to `main` are released by semantic-release from the
 The debug core and both servers were first written for
 [ps5debug-NG](https://github.com/Pharaoh2k/ps5debug-NG); its maintainer
 suggested making them a standalone payload. `source/kern_dbreg.c`,
-`source/proc_field_offsets.c` and `include/sdk_shim.h` come from
-ps5debug-NG (GPL-3.0). John Törnblom's
+`source/vmmap.c`, `source/proc_field_offsets.c` and `include/sdk_shim.h`
+come from ps5debug-NG (GPL-3.0). John Törnblom's
 [gdbsrv](https://github.com/ps5-payload-dev/gdbsrv) showed the way for a
 debugger in its own payload process; the process lookup and notifications
 in `source/payload_util.c` follow it. Built with the

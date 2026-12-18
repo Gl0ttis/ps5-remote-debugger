@@ -139,6 +139,31 @@ static void probe(void) {
     uint8_t junk[16];
     say("read 16 at 0x43 (unmapped): rc %d (want nonzero)", proc_read_mem_status(pid, 0x43, 16, junk));
 
+    void *maps = NULL;
+    int nmaps = 0;
+    int mrc = sys_proc_vm_map(pid, &maps, &nmaps);
+    struct proc_vm_map_entry *me = (struct proc_vm_map_entry *)maps;
+    int rip_in = 0, low_in = 0;
+    for (int i = 0; mrc == 0 && i < nmaps; i++) {
+        if (rip && rip >= me[i].start && rip < me[i].end) rip_in = 1;
+        if (0x43 >= me[i].start && 0x43 < me[i].end) low_in = 1;
+    }
+    say("VM map: rc %d, %d entries, first %#lx-%#lx '%.32s'; rip mapped %d, 0x43 mapped %d",
+        mrc, nmaps, mrc == 0 && nmaps ? (unsigned long)me[0].start : 0UL,
+        mrc == 0 && nmaps ? (unsigned long)me[0].end : 0UL, mrc == 0 && nmaps ? me[0].name : "", rip_in, low_in);
+    if (mrc == 0) {
+        struct proc_vm_map_entry *aug = NULL;
+        int naug = 0, aux = 0, sorted = 1;
+        int arc = proc_ptwalk_augment(pid, me, nmaps, &aug, &naug);
+        for (int i = 0; arc == 0 && i < naug; i++) {
+            if (!strcmp(aug[i].name, "(aux)")) aux++;
+            if (i && aug[i].start < aug[i - 1].start) sorted = 0;
+        }
+        say("page-table augment: rc %d, %d entries (%d aux), sorted %d", arc, naug, aux, sorted);
+        free(aug);
+    }
+    free(maps);
+
     if (rrc == 0 && rip) {
         uint8_t orig[16], back[16], cc = 0xCC;
         int r1 = proc_read_mem_status(pid, rip, 16, orig);
