@@ -29,12 +29,14 @@ struct fk_lwp {
     int      stepping;
     // siginfo of the thread's last stop (PT_LWPINFO)
     int      si_valid, si_signo, si_code;
+    int      pl_flags;          // PT_LWPINFO pl_flags of a thread event stop
+    int      exiting;           // its exit event was reported: gone at the next resume
 };
 
 // A status wait4 will report once the process runs and `at` has passed:
 // a stop (on lwp, with siginfo), an exit, or death by a signal.
 struct fk_event {
-    enum { FK_EV_STOP, FK_EV_EXIT, FK_EV_SIGNALED } kind;
+    enum { FK_EV_STOP, FK_EV_EXIT, FK_EV_SIGNALED, FK_EV_LWP_BORN, FK_EV_LWP_EXIT } kind;
     int      sig;               // stop: signal; exit: code; signaled: signal
     int      lwp;
     int      si_valid, si_code;
@@ -53,6 +55,8 @@ struct fk_state {
     struct fk_lwp lwp[FK_MAX_LWP];
     struct fk_event ev[FK_MAX_EV];
     int nev;
+    int lwp_events;             // PT_LWP_EVENTS on: thread births and exits stop it
+    int lwp_events_sticky;      // PT_LWP_EVENTS(0) leaves them on (events already queued)
 
     // its memory: [FK_MEM_BASE, FK_MEM_BASE + FK_MEM_SIZE)
     uint8_t mem[FK_MEM_SIZE];
@@ -109,6 +113,11 @@ extern struct fk_state fk;
 void fk_reset(int nlwp);
 void fk_queue_stop(int lwp, int sig, int si_code, uint64_t rip, uint64_t dr6);
 void fk_queue_exit(int code);
+// A thread birth (a new thread `lwp`) or exit, as PT_LWP_EVENTS reports them:
+// a SIGTRAP stop on that thread, pl_flags BORN or EXITED, no siginfo.  With
+// events off, the thread still comes or goes, without a stop.
+void fk_queue_lwp_born(int lwp);
+void fk_queue_lwp_exit(int lwp);
 uint64_t fk_rip(int lwp);
 void fk_set_rip(int lwp, uint64_t rip);
 struct fk_lwp *fk_find(int lwp);

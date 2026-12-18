@@ -178,6 +178,22 @@ int  dbg_threads(int **out);       // malloc'd lwp ids; count, or <0
 int  dbg_first_thread(void);       // 0 if none
 int  dbg_stopped_thread(void);     // thread of the last stop (PT_LWPINFO), or 0
 int  dbg_thread_alive(int lwp);
+
+// Thread events (PT_LWP_EVENTS): the kernel stops the target at each thread
+// birth and exit; dbg_poll records the event and resumes the target at once,
+// in the mode it was running in (a step stays a step), without reporting a
+// stop.  Off by default; a front end that wants them turns them on with the
+// target stopped.  Events are queued (DBG_MAX_THREAD_EVENTS); if the queue
+// was full, dbg_thread_events_lost() says so once, and the front end should
+// rebuild its thread list at the next stop.
+#define DBG_MAX_THREAD_EVENTS 64
+struct dbg_thread_event {
+    int lwp;
+    int born;               // 1: created, 0: exited
+};
+int  dbg_set_thread_events(int on);
+int  dbg_next_thread_event(struct dbg_thread_event *ev);   // 1 when one was taken
+int  dbg_thread_events_lost(void);
 // Freeze a thread (stopped target): it stays suspended through every resume
 // and step until thawed.  Detach thaws all.  0 = ok.
 int  dbg_freeze(int lwp, int frozen);

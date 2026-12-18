@@ -65,7 +65,10 @@ typedef enum {
 } vr_stop_reason;
 
 typedef struct {
-    enum { VR_EV_STOPPED, VR_EV_EXITED, VR_EV_KILLED } kind;
+    // THREAD_CREATED / THREAD_EXITED: reported while the target runs (tid);
+    // the target is not stopped for them.
+    enum { VR_EV_STOPPED, VR_EV_EXITED, VR_EV_KILLED,
+           VR_EV_THREAD_CREATED, VR_EV_THREAD_EXITED } kind;
     int            tid, sig, requested;
     vr_stop_reason reason;
     uint64_t       addr;                // breakpoint / watchpoint address, 0 if none

@@ -974,6 +974,22 @@ static int step_event(vr_session *s, int tid, vr_stop_reason reason, uint64_t ad
 
 static void on_target_event(vr_session *s, const vr_event *ev) {
     if (!s->attached) return;
+    if (ev->kind == VR_EV_THREAD_CREATED || ev->kind == VR_EV_THREAD_EXITED) {
+        // As msvsmon while the process runs: DkmThread_Create and
+        // OnThreadExit as threads come and go (same shapes as at attach and
+        // at exit).  The thread list is compared again at the next stop.
+        int i = 0;
+        while (i < s->nthreads && s->threads[i].tid != ev->tid) i++;
+        if (ev->kind == VR_EV_THREAD_CREATED && i == s->nthreads) {
+            vr_thread t;
+            memset(&t, 0, sizeof(t));
+            t.tid = ev->tid;
+            cb_thread_create(s, &t);
+        } else if (ev->kind == VR_EV_THREAD_EXITED && i < s->nthreads) {
+            cb_thread_exit(s, i, 0);
+        }
+        return;
+    }
     if (ev->kind != VR_EV_STOPPED) {
         s->step.active = 0;
         // As msvsmon when a process ends on its own: every thread's exit,
@@ -1245,7 +1261,9 @@ int vr_session_run(vr_session *s) {
             on_target_event(s, &ev);
             continue;
         }
-        if (s->io->wait && !s->io->wait(s->io->ctx, 1000)) continue;
+        // Attached, the target is checked every few ms: a thread event holds
+        // the whole process until dbgcore resumes it from that check.
+        if (s->io->wait && !s->io->wait(s->io->ctx, s->attached ? 5 : 1000)) continue;
         vr_msg *m = recv_msg(s);
         if (!m) {
             vr_log("  [NMF] end of session");

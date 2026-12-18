@@ -344,6 +344,96 @@ static void t_dbregs_msrs_zero(void) {
     dbg_detach();
 }
 
+// ---- thread events (PT_LWP_EVENTS) ----
+
+static int log_has(const char *what) { return strstr(fk.log, what) != NULL; }
+
+// A birth or exit is recorded and the target resumed at once with no signal;
+// it is never reported as a stop.
+static void t_thread_events_not_stops(void) {
+    attach();
+    check(dbg_set_thread_events(1) == 0 && fk.lwp_events, "thread events: turned on while stopped");
+    fk.log[0] = 0;
+    dbg_resume(0, 0);
+    fk_queue_lwp_born(200);
+    fk_queue_lwp_exit(101);
+    struct dbg_stop st;
+    int got = poll_until(&st, 200000);
+    struct dbg_thread_event e1 = {0}, e2 = {0};
+    int n1 = dbg_next_thread_event(&e1), n2 = dbg_next_thread_event(&e2);
+    check(!got && dbg_running(), "thread events: a birth and an exit are not reported as stops");
+    check(n1 && e1.lwp == 200 && e1.born && n2 && e2.lwp == 101 && !e2.born,
+          "thread events: ... both are queued, in order");
+    check(!log_has("sig 5"), "thread events: ... and the target is resumed without the SIGTRAP");
+    check(fk_find(200) && !fk_find(101), "thread events: ... the new thread runs, the exited one is gone");
+    fk_queue_stop(100, FK_SIGTRAP, FK_TRAP_BRKPT, 0, 0);
+    got = poll_until(&st, 200000);
+    check(got && st.kind == DBG_STOPPED, "thread events: a real stop after them is still reported");
+    dbg_detach();
+}
+
+// A single step holds the other threads; an event during it must not turn
+// it into a continue, and a thread born meanwhile is held too.
+static void t_thread_event_during_step(void) {
+    attach();
+    dbg_set_thread_events(1);
+    fk_queue_lwp_born(200);                  // before the step's own stop
+    fk.log[0] = 0;
+    dbg_resume(100, 1);
+    struct dbg_stop st;
+    int got = poll_until(&st, 500000);
+    struct fk_lwp *born = fk_find(200);
+    check(got && st.reason == DBG_R_STEP && st.lwp == 100,
+          "thread events: a step survives an event (it still ends as a step)");
+    check(strstr(fk.log, "STEP(100,sig 0)") && !strstr(fk.log, "CONT("),
+          "thread events: ... the target is stepped again, not continued");
+    check(born && strstr(fk.log, "SUSPEND(200)") && !born->suspended,
+          "thread events: ... the thread born during it was held, and released with the others");
+    dbg_detach();
+}
+
+// A frozen thread that exits is forgotten (nothing resumes or suspends it
+// later); the stepping thread exiting ends the step as a stop.
+static void t_thread_exit_bookkeeping(void) {
+    attach();
+    dbg_set_thread_events(1);
+    dbg_freeze(101, 1);
+    dbg_resume(0, 0);
+    fk_queue_lwp_exit(101);
+    struct dbg_stop st;
+    poll_until(&st, 200000);
+    check(s_nfrozen == 0, "thread events: a frozen thread that exits is forgotten");
+    dbg_interrupt();
+    poll_until(&st, 500000);
+
+    fk.log[0] = 0;
+    fk_queue_lwp_exit(102);                  // before the step's own stop
+    dbg_resume(102, 1);
+    int got = poll_until(&st, 500000);
+    int held = 0;
+    for (int i = 0; i < fk.nlwp; i++) if (fk.lwp[i].suspended) held = 1;
+    check(got && st.kind == DBG_STOPPED && st.lwp != 102 && !held,
+          "thread events: the stepping thread exiting ends the step as a stop, no thread left held");
+    dbg_detach();
+}
+
+// Detach turns events off first; an event already queued is let go by the
+// drain like any other stop: not rewound, its SIGTRAP not delivered.
+static void t_thread_event_in_drain(void) {
+    attach();
+    dbg_set_thread_events(1);
+    fk.lwp_events_sticky = 1;
+    uint64_t rip = fk_rip(100);
+    fk.log[0] = 0;
+    fk_queue_lwp_born(200);
+    int rc = dbg_detach();
+    check(rc == 0 && !fk.traced && claim_consistent() && log_has("LWP_EVENTS(0)"),
+          "thread events: detach turns them off and completes");
+    check(!log_has("sig 5") && fk_rip(100) == rip,
+          "thread events: ... an event collected in the drain is neither rewound nor delivered");
+    fk.lwp_events_sticky = 0;
+}
+
 static void t_watch_identity(void) {
     attach();
     int r1 = dbg_set_hw(A, 4, DBG_HW_WRITE, Z2);
@@ -716,6 +806,10 @@ int main(void) {
     t_rewind_needs_elevation();
     t_unmapped_needs_both_maps();
     t_dbregs_msrs_zero();
+    t_thread_events_not_stops();
+    t_thread_event_during_step();
+    t_thread_exit_bookkeeping();
+    t_thread_event_in_drain();
     printf("%s (%d failed)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }

@@ -91,6 +91,20 @@ void fk_queue_exit(int code) {
     push((struct fk_event){FK_EV_EXIT, code, 0, 0, 0, 0, 0, 0});
 }
 
+void fk_queue_lwp_born(int lwp) {
+    push((struct fk_event){FK_EV_LWP_BORN, FK_SIGTRAP, lwp, 0, 0, 0, 0, 0});
+}
+
+void fk_queue_lwp_exit(int lwp) {
+    push((struct fk_event){FK_EV_LWP_EXIT, FK_SIGTRAP, lwp, 0, 0, 0, 0, 0});
+}
+
+static void remove_exiting(void) {
+    for (int i = 0; i < fk.nlwp; )
+        if (fk.lwp[i].exiting) fk.lwp[i] = fk.lwp[--fk.nlwp];
+        else i++;
+}
+
 // ---- process calls ----
 
 int fake_getpid(void) { return 1; }
@@ -149,15 +163,40 @@ int fake_wait4(int pid, int *status, int options, void *ru) {
         fk.pending_sigstop = 0;
         fk_queue_stop(fk.lwp[0].id, FK_SIGSTOP, 0, 0, 0);
     }
+again:
     if (!fk.running || fk.nev == 0 || fk.ev[0].at > fk.now) return 0;
     struct fk_event e = fk.ev[0];
     memmove(fk.ev, fk.ev + 1, (size_t)(--fk.nev) * sizeof(e));
     switch (e.kind) {
+    case FK_EV_LWP_BORN:
+    case FK_EV_LWP_EXIT: {
+        struct fk_lwp *l = fk_find(e.lwp);
+        if (e.kind == FK_EV_LWP_BORN && !l && fk.nlwp < FK_MAX_LWP) {
+            l = &fk.lwp[fk.nlwp++];
+            memset(l, 0, sizeof(*l));
+            l->id = e.lwp;
+            fk_set_rip(e.lwp, FK_MEM_BASE + 0x800);
+        }
+        if (!l) goto again;
+        if (e.kind == FK_EV_LWP_EXIT) l->exiting = 1;
+        if (!fk.lwp_events) {                  // no stop: it just happens
+            remove_exiting();
+            goto again;
+        }
+        fk.running = 0;
+        fk.last_lwp = e.lwp;
+        l->si_valid = 0;
+        l->stepping = 0;
+        l->pl_flags = e.kind == FK_EV_LWP_BORN ? 0x108 : 0x204;   // + SCX / SCE, as on the console
+        *status = (FK_SIGTRAP << 8) | 0x7F;
+        return pid;
+    }
     case FK_EV_STOP: {
         fk.running = 0;
         fk.last_lwp = e.lwp;
         struct fk_lwp *l = fk_find(e.lwp);
         if (l) {
+            l->pl_flags = 0;
             l->si_valid = e.si_valid;
             l->si_signo = e.sig;
             l->si_code = e.si_code;
@@ -250,6 +289,9 @@ long ptrace_raw(int op, int id, void *addr, int data) {
             if (fk_rip(fk.lwp[i].id) == fk.watch_rip && fk.lwp[i].si_valid
                 && fk.lwp[i].si_code == FK_TRAP_BRKPT)
                 fk.bad_resumes++;
+        remove_exiting();
+        if (!is_pid && !fk_find(id)) { errno = ESRCH; return -1; }
+        l = fk_find(id);
         if (op == PT_STEP) {
             fk.n_step++;
             if (!l) { errno = EINVAL; return -1; }
@@ -271,6 +313,11 @@ long ptrace_raw(int op, int id, void *addr, int data) {
         fk.running = 1;
         fk.n_detach++;
         return 0;
+    case PT_LWP_EVENTS:
+        logf_("LWP_EVENTS(%d)", data);
+        if (fk.running) { errno = EBUSY; return -1; }
+        if (data || !fk.lwp_events_sticky) fk.lwp_events = data;
+        return 0;
     case PT_GETNUMLWPS:
         return fk.nlwp;
     case PT_GETLWPLIST: {
@@ -284,9 +331,10 @@ long ptrace_raw(int op, int id, void *addr, int data) {
         memset(li, 0, (size_t)data);
         if (!t) { errno = EINVAL; return -1; }
         *(int32_t *)li = t->id;
+        *(uint32_t *)(li + 0x08) = (uint32_t)t->pl_flags;
         if (t->si_valid && !fk.lwpinfo_no_si) {
             *(int32_t *)(li + 0x04) = 1;            // PL_EVENT_SIGNAL
-            *(uint32_t *)(li + 0x08) = 0x20;        // PL_FLAG_SI
+            *(uint32_t *)(li + 0x08) |= 0x20;       // PL_FLAG_SI
             *(int32_t *)(li + 0x30) = t->si_signo;
             *(int32_t *)(li + 0x38) = t->si_code;
         }
