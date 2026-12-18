@@ -30,8 +30,9 @@ versions are untested.
   target: breakpoint bytes are restored, debug registers and single-step
   flags are cleared, and traps already queued on other threads are drained.
   A client that disconnects detaches its target; it is never left stopped.
-- **Breakpoints:** hardware (4 debug registers, per thread, also in shared
-  system libraries) and software (int3).
+- **Breakpoints:** hardware (4 debug registers, per thread) and software
+  (int3), also in shared system libraries without affecting other
+  processes.
 - **Data watchpoints:** write, read and access, 1, 2, 4 or 8 bytes,
   naturally aligned.
 - **Run control:** continue, interrupt (Ctrl+C / Break All), single step;
@@ -77,9 +78,10 @@ $ gdb
 - GDB has no process list over this protocol; take the pid from Visual
   Studio's Attach dialog or any process lister. (The stub answers LLDB's
   process list query, `qfProcessInfo`.)
-- Use `hbreak` for breakpoints in shared system libraries (`.sprx`).
-  A software breakpoint (`break`) writes an int3 byte into the process's
-  memory.
+- `break` sets a software breakpoint (an int3 byte written into the
+  process's memory), `hbreak` a hardware one (4 debug registers). Both work
+  in shared system libraries (`.sprx`): the write gives the debugged process
+  its own copy of the page, so other processes are not affected.
 - `watch`, `rwatch` and `awatch` set hardware watchpoints.
 
 ### Visual Studio
@@ -151,7 +153,8 @@ make SDK=/opt/ps5-payload-sdk     # or set PS5_PAYLOAD_SDK
 This builds `ps5rdbg.elf`, and `ps5rdbg-probe.elf`, a hardware check of
 the platform layer for porting work: it listens on port 9257 and, on a
 `run` line, attaches to the running game (`eboot.bin`) and logs each step
-back (see `source/probe.c`).
+back, including whether a breakpoint written into a shared system library
+stays private to the game (see `source/probe.c`).
 
 `make VSREMOTE_LOG=1` builds a payload that logs the Visual Studio sessions
 to `/data/ps5-remote-debugger/vsremote.log`; creating the file

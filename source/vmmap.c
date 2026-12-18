@@ -390,3 +390,21 @@ int proc_ptwalk_augment(uint32_t pid,
     free(e);
     return rc;
 }
+
+// The physical address a process's virtual address maps to (0 on success).
+int proc_vtophys(uint32_t pid, uint64_t va, uint64_t *phys) {
+    *phys = 0;
+    if ((int32_t)pid <= 0 || ptw_discover() != 1) return 1;
+    intptr_t kproc = kernel_get_proc_fast((pid_t)pid);
+    uint64_t vmspace = 0, pair[2];
+    if (!kproc
+        || kernel_copyout_fast((intptr_t)(kproc + PTW_PROC_VMSPACE_OFF), &vmspace, 8) != 0
+        || !vmspace
+        || kernel_copyout_fast((intptr_t)(vmspace + g_ptw_pmap_off), pair, sizeof(pair)) != 0)
+        return 1;
+    uint64_t cr3 = pair[1];
+    if (cr3 == 0 || (cr3 & 0xFFF) || cr3 >= PTW_PHYS_BOUND || pair[0] - cr3 != g_ptw_dmap)
+        return 1;
+    *phys = ptw_vtophys(g_ptw_dmap, cr3, va);
+    return *phys ? 0 : 1;
+}

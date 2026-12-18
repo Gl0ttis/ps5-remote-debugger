@@ -39,3 +39,5 @@ struct proc_vm_map_entry {
 int  sys_proc_vm_map(uint32_t pid, void **out_maps, int *out_count);
 int  proc_ptwalk_augment(uint32_t pid, struct proc_vm_map_entry *v, int v_count,
                          struct proc_vm_map_entry **out_buf, int *out_count);
+// The physical address of a process's virtual address (vmmap.c).  0 on success.
+int  proc_vtophys(uint32_t pid, uint64_t va, uint64_t *phys);

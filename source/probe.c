@@ -16,6 +16,7 @@
 #include "proc.h"
 #include "dbreg.h"
 #include "kern_dbreg.h"
+#include "dbgcore.h"
 #include "platform.h"
 #include "payload_util.h"
 
@@ -63,6 +64,11 @@ static int wait_stop(int pid, int *status, int ms) {
     return 0;
 }
 
+static const char *base_name(const char *path) {
+    const char *s = strrchr(path, '/');
+    return s ? s + 1 : path;
+}
+
 static const char *path_name(int p) {
     switch (p) {
     case MEM_PATH_PTIO:      return "PT_IO";
@@ -71,6 +77,93 @@ static const char *path_name(int p) {
     case MEM_PATH_FAILED:    return "FAILED";
     default:                 return "none";
     }
+}
+
+// Does a breakpoint-style write into a shared system library stay private to
+// the target?  The target (stopped) and another process both map
+// libkernel.sprx, backed by the same physical pages.  A padding byte (an int3
+// after a ret, never executed) is changed in the target through the debugger's
+// write path; then the physical pages and the byte are compared in both
+// processes, and the byte is restored.
+static void shared_library_privacy(int pid) {
+    // A system library the target shares with another process: the first of
+    // the target's .sprx modules that another process maps too (same file
+    // name and size).
+    struct dbg_module *tm = NULL;
+    int ntm = dbg_modules(pid, &tm);
+    struct dbg_proc *procs = NULL;
+    int np = dbg_processes(&procs);
+    int obs = 0;
+    uint64_t tbase = 0, tsize = 0, obase = 0;
+    char lib[64] = "", oname[32] = "-";
+    for (int p = 0; p < np && !obs; p++) {
+        if (procs[p].pid == pid || procs[p].pid == getpid()) continue;
+        struct dbg_module *om = NULL;
+        int nom = dbg_modules(procs[p].pid, &om);
+        for (int i = 0; i < ntm && !obs; i++) {
+            const char *n = base_name(tm[i].path);
+            if (!strstr(n, ".sprx")) continue;
+            for (int j = 0; j < nom; j++)
+                if (!strcmp(base_name(om[j].path), n) && om[j].size == tm[i].size) {
+                    obs = procs[p].pid;
+                    tbase = tm[i].base; tsize = tm[i].size; obase = om[j].base;
+                    snprintf(lib, sizeof(lib), "%s", n);
+                    snprintf(oname, sizeof(oname), "%s", procs[p].name);
+                    break;
+                }
+        }
+        free(om);
+    }
+    free(procs);
+    free(tm);
+    say("privacy: shared library %s: target %#lx (+%#lx); observer pid %d (%s) at %#lx",
+        obs ? lib : "-", (unsigned long)tbase, (unsigned long)tsize, obs, oname, (unsigned long)obase);
+    if (!obs) return;
+
+    // A padding byte: "c3 cc cc" (ret, int3, int3) in the first 1 MiB of text;
+    // the second int3 is the target.
+    uint8_t chunk[0x4000];
+    uint64_t off = 0, found = 0;
+    for (off = 0; off < 0x100000 && off < tsize && !found; off += sizeof(chunk)) {
+        if (proc_read_mem_status(pid, tbase + off, sizeof(chunk), chunk) != 0) continue;
+        for (size_t i = 0; i + 2 < sizeof(chunk); i++)
+            if (chunk[i] == 0xC3 && chunk[i + 1] == 0xCC && chunk[i + 2] == 0xCC) {
+                found = off + i + 2;
+                break;
+            }
+    }
+    if (!found) { say("privacy: no padding byte found"); return; }
+    uint64_t ta = tbase + found, oa = obase + found;
+
+    uint8_t tb = 0, ob = 0;
+    uint64_t tp0 = 0, op0 = 0, tp1 = 0, op1 = 0;
+    proc_read_mem_status(pid, ta, 1, &tb);
+    proc_read_mem_status(obs, oa, 1, &ob);
+    int r1 = proc_vtophys(pid, ta, &tp0), r2 = proc_vtophys(obs, oa, &op0);
+    say("privacy: before: target %#lx = %02x phys %#lx (rc %d); observer %#lx = %02x phys %#lx (rc %d); same page %d",
+        (unsigned long)ta, tb, (unsigned long)tp0, r1, (unsigned long)oa, ob, (unsigned long)op0, r2,
+        tp0 && tp0 == op0);
+    if (tb != 0xCC || ob != 0xCC) { say("privacy: bytes differ before the write: stop"); return; }
+
+    uint8_t nop = 0x90;
+    int w = proc_write_mem(pid, ta, 1, &nop);
+    say("privacy: write 90 in the target: rc %d via %s", w, path_name(g_mem_last_write_path));
+    proc_read_mem_status(pid, ta, 1, &tb);
+    proc_read_mem_status(obs, oa, 1, &ob);
+    proc_vtophys(pid, ta, &tp1);
+    proc_vtophys(obs, oa, &op1);
+    say("privacy: after: target = %02x phys %#lx; observer = %02x phys %#lx",
+        tb, (unsigned long)tp1, ob, (unsigned long)op1);
+    say("privacy: RESULT: %s",
+        w != 0 ? "write failed" :
+        (ob == 0xCC && tp1 != op1) ? "PRIVATE (the target got its own copy of the page)" :
+        (ob == 0x90) ? "SHARED (the observer sees the write)" : "unclear");
+
+    uint8_t cc = 0xCC;
+    int rw = proc_write_mem(pid, ta, 1, &cc);
+    proc_read_mem_status(pid, ta, 1, &tb);
+    proc_read_mem_status(obs, oa, 1, &ob);
+    say("privacy: restore: rc %d; target = %02x, observer = %02x", rw, tb, ob);
 }
 
 static void probe(void) {
@@ -180,6 +273,8 @@ static void probe(void) {
             say("verify restore: rc %d same %d", r3, r3 == 0 && memcmp(back, orig, 16) == 0);
         }
     }
+
+    shared_library_privacy(pid);
 
     errno = 0;
     long drc = ptrace_elev(PT_DETACH, pid, (void *)1, 0);

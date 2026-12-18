@@ -2,11 +2,12 @@
 //
 // The PS5 debug target of the VS session, on dbgcore.
 //
-// Breakpoint policy: hardware (debug registers) by default.  Software int3
-// breakpoints are used only in the game's own /app0 code, once the four
-// hardware slots are taken: system library pages are shared between
-// processes, and whether a write to one stays private to the target is not
-// verified, so an int3 there could stop other processes too.
+// Breakpoint policy: hardware (debug registers) by default; software int3
+// breakpoints once the four hardware slots are taken, in any loaded module's
+// code.  System library pages are shared between processes, but the write
+// gives the target its own copy of the page (copy on write, checked on the
+// console by the probe's shared-library test), so other processes never see
+// the int3.
 //
 // A thread stopped on a breakpoint executes that instruction first when the
 // target resumes (the breakpoint is lifted for one single step), or it would
@@ -301,9 +302,8 @@ static int hw_used(ps5_target *p) {
     return n;
 }
 
-static int own_code(ps5_target *p, uint64_t addr) {
-    const vr_module *m = module_at(p, addr);
-    return m && !strncmp(m->path, "/app0/", 6);
+static int in_module(ps5_target *p, uint64_t addr) {
+    return module_at(p, addr) != NULL;
 }
 
 static int plant(const bp_t *b) {
@@ -1007,9 +1007,9 @@ static int t_add_breakpoint(vr_target *t, uint64_t addr, const vr_uuid *owner, c
         rc = 0;
     } else if (p->nbps < MAX_BPS) {
         int hw = hw_used(p) < DBG_MAX_HW;
-        if (!hw && !own_code(p, addr)) {
+        if (!hw && !in_module(p, addr)) {
             vr_log("  [ps5] no free hardware breakpoint slot for %#llx (software breakpoints "
-                   "are only allowed in the game's own /app0 code)", (unsigned long long)addr);
+                   "need the address in a loaded module)", (unsigned long long)addr);
         } else {
             bp_t nb;
             memset(&nb, 0, sizeof(nb));
