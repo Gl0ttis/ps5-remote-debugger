@@ -33,8 +33,9 @@ struct proc_vm_map_entry {
     uint64_t offset;
     uint16_t prot;
 } __attribute__((packed));
-// Not available in the standalone payload yet: both fail, so the debug core
-// treats a page's presence as unknown (it keeps such breakpoints claimed).
+// A process's VM map entries (malloc'd), and the same merged with the mapped
+// ranges its page tables have and the VM map lacks ("(aux)" entries), sorted
+// by start (vmmap.c).  0 on success.
 int  sys_proc_vm_map(uint32_t pid, void **out_maps, int *out_count);
 int  proc_ptwalk_augment(uint32_t pid, struct proc_vm_map_entry *v, int v_count,
                          struct proc_vm_map_entry **out_buf, int *out_count);

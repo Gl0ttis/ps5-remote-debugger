@@ -21,7 +21,7 @@ VSREMOTE_LOG ?= 0
 CFLAGS  += -DVSREMOTE_LOG=$(VSREMOTE_LOG)
 
 CORE    := source/kernel_locked.c source/dbgcore.c source/dbreg.c source/kern_dbreg.c source/platform.c \
-           source/proc_field_offsets.c source/payload_util.c
+           source/proc_field_offsets.c source/payload_util.c source/vmmap.c
 
 all: ps5rdbg.elf ps5rdbg-probe.elf
 
