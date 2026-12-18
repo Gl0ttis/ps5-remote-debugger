@@ -1,0 +1,26 @@
+{
+  "branches": ["main"],
+  "tagFormat": "v${version}",
+  "plugins": [
+    "@semantic-release/commit-analyzer",
+    "@semantic-release/release-notes-generator",
+    [
+      "@semantic-release/exec",
+      {
+        "prepareCmd": "make clean all VERSION=${nextRelease.version}"
+      }
+    ],
+    [
+      "@semantic-release/github",
+      {
+        "assets": [
+          {
+            "path": "ps5rdbg.elf",
+            "name": "ps5rdbg-${nextRelease.version}.elf",
+            "label": "ps5rdbg.elf (v${nextRelease.version})"
+          }
+        ]
+      }
+    ]
+  ]
+}
