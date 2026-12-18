@@ -25,9 +25,8 @@ extern int  sceApplicationContinue(int app_id);
 extern int  _sceApplicationGetAppId(int pid, int *app_id_out);
 
 #define FPREG_BLOB_SIZE  0x340
-// Debug registers in the 0x80-byte layout; ptrace_{get,set}dbregs_full give
-// the kernel its 0xB8-byte structure (dbreg.h).
-#define DBREG_BLOB_SIZE  DBREG_SIZE
+// Debug registers as the kernel's 0xB8-byte struct dbreg (dbreg.h).
+#define DBREG_BLOB_SIZE  sizeof(struct ps5_dbreg)
 
 #define SIGSTOP_NUM 17
 
@@ -429,7 +428,7 @@ static int sync_dbregs(void) {
         if (!enable && fw_uses_kernel_dbreg_path()
             && kern_set_dbregs(s_pid, lwps[i], dbregs) == 0)
             continue;
-        if (ptrace_setdbregs_full(lwps[i], dbregs, false) == 0) continue;
+        if (ptrace_raw(PT_SETDBREGS, lwps[i], dbregs, 0) == 0) continue;
         if (errno != ESRCH) failed++;
     }
     free(lwps);
@@ -503,12 +502,12 @@ static void capture_dr6(int lwp) {
     if (fw_uses_kernel_dbreg_path()) {
         if (kern_get_dbregs(s_pid, lwp, db) != 0) return;
     } else {
-        if (ptrace_getdbregs_full(lwp, db, true) != 0) return;
+        if (ptrace_elev(PT_GETDBREGS, lwp, db, 0) != 0) return;
     }
     s_stop_dr6 = ((uint64_t *)db)[6];
     if (s_stop_dr6 & 0x400F) {
         build_dbregs(db);                       // our DR0-3/DR7, DR6 = 0
-        ptrace_setdbregs_full(lwp, db, true);
+        ptrace_elev(PT_SETDBREGS, lwp, db, 0);
     }
 }
 

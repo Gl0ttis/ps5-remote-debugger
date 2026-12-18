@@ -129,9 +129,10 @@ its result, and the writes are allowed.
 - **Breakpoints** set in the Disassembly window or by address.
   - Hardware execution breakpoints by default: 4 debug registers, no code
     patching, and they work in shared system libraries.
-  - Software (int3) breakpoints only inside the game's own code, and only
-    once the hardware slots are used up. System library pages are shared
-    between processes, so patching them could stop other processes too.
+  - Software (int3) breakpoints once the hardware slots are used up, in the
+    code of any loaded module. System library pages are shared between
+    processes, but writing the int3 gives the debugged process its own copy
+    of the page, so other processes are not affected.
 - **Stepping:** Step Into, Step Over and Step Out, done on the console as
   msvsmon does.
   - Step Over runs a `call` to its return address.
@@ -190,7 +191,6 @@ order of usefulness:
 | **Modules and threads appearing while the target runs.** Today the lists are refreshed at each stop. | Report load/unload and thread create/exit while running, e.g. by polling the kernel lists. |
 | **"Unhandled" only when it is.** A crash VS is not set to break on when thrown is reported as unhandled without checking whether the game handles the signal. | Read the game's signal handlers (the kernel's per-process signal actions). |
 | **Editing x87, SSE and AVX registers.** | dbgcore can read the FPU state but not write it. |
-| **More than 4 breakpoints in system libraries.** | A safe way to patch a single process's view of a shared page. |
 | **Saving a dump** (Debug > Save Dump As). | A minidump writer over dbgcore's memory and register access. |
 | **Launching a process** (F5 instead of attach). | Starting a title from the payload; out of scope for now. |
 | **Symbols and source-level debugging**, and return values after Step Out (VS shows them only with symbols). | VS needs PDBs. PS5 modules carry no debug info, so names come from exports only. |

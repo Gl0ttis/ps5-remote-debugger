@@ -323,6 +323,27 @@ static int hw_on(uint64_t addr) {
 #define Z3 DBG_HOLDER(3)
 #define Z4 DBG_HOLDER(4)
 
+// The debug registers go to the kernel as its full 0xB8-byte struct dbreg,
+// with the seven AMD MSR fields after dr[0..15] zero: a stale breakpoint
+// address mask there would make an execution breakpoint match a whole block
+// of addresses.
+static void t_dbregs_msrs_zero(void) {
+    attach();
+    for (int i = 0; i < 3; i++)
+        memset(fk.lwp[i].dbregs + 0x80, 0xA5, 0x38);   // what a kernel could hold
+    dbg_set_hw(A, 4, DBG_HW_WRITE, Z2);
+    int zero = 1, armed = 1;
+    for (int i = 0; i < 3; i++) {
+        for (int k = 0x80; k < 0xB8; k++) if (fk.lwp[i].dbregs[k]) zero = 0;
+        uint64_t dr7;
+        memcpy(&dr7, fk.lwp[i].dbregs + 0x38, 8);
+        if (!(dr7 & 3)) armed = 0;
+    }
+    check(armed && zero, "dbregs: every thread gets the watchpoint, with the MSR fields after dr[] zero");
+    dbg_clear_hw(A, 4, DBG_HW_WRITE, Z2);
+    dbg_detach();
+}
+
 static void t_watch_identity(void) {
     attach();
     int r1 = dbg_set_hw(A, 4, DBG_HW_WRITE, Z2);
@@ -694,6 +715,7 @@ int main(void) {
     t_drain_kill_fails();
     t_rewind_needs_elevation();
     t_unmapped_needs_both_maps();
+    t_dbregs_msrs_zero();
     printf("%s (%d failed)\n", failures ? "FAIL" : "PASS", failures);
     return failures ? 1 : 0;
 }
