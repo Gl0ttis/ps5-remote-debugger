@@ -12,6 +12,7 @@
 // it crashes at the next hit.
 
 #include "../source/dbgcore.c"
+#include "../source/dump.c"
 #include "fake_kernel.h"
 
 
@@ -379,6 +380,78 @@ static void t_fpu_write(void) {
     rc = dbg_set_fpu(l->id, &f);
     check(rc == 0 && fk.n_setfp == 1 && l->xsave[0xA0 + 32] == 0x33, "fpu: without XSTATE, PT_SETFPREGS");
     fk.no_xstate = 0;
+    dbg_detach();
+}
+
+// ---- minidumps ----
+
+static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t rd64(const uint8_t *p) { return rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+
+// The file's stream of a type: its offset, or 0.
+static uint32_t md_stream(const uint8_t *d, size_t n, uint32_t type, uint32_t *size) {
+    uint32_t count = rd32(d + 8), dir = rd32(d + 12);
+    for (uint32_t i = 0; i < count && dir + 12 * (i + 1) <= n; i++)
+        if (rd32(d + dir + 12 * i) == type) { *size = rd32(d + dir + 12 * i + 4); return rd32(d + dir + 12 * i + 8); }
+    return 0;
+}
+
+static void t_minidump(void) {
+    attach();
+    for (int i = 0; i < 3; i++) {                     // stacks inside the fake memory
+        uint64_t sp = FK_MEM_BASE + 0x1000 + 0x200 * (uint64_t)i;
+        memcpy(fk.lwp[i].regs + 0xA0, &sp, 8);
+    }
+    for (int i = 0; i < FK_MEM_SIZE; i++) fk.mem[i] = (uint8_t)(i * 7);
+    const char *path = "/tmp/ps5rdbg_test.dmp";
+    char err[256];
+    struct dbg_dump_exc x = {101, 11, 1, FK_MEM_BASE + 0x110, 0};
+    int rc = dbg_write_minidump(path, 0, DBG_DUMP_DEFAULT_CAP, 101, &x, NULL, NULL, err, sizeof(err));
+    FILE *f = fopen(path, "rb");
+    static uint8_t d[1 << 16];
+    size_t n = f ? fread(d, 1, sizeof(d), f) : 0;
+    if (f) fclose(f);
+    check(rc == 0 && n > 32 && rd32(d) == 0x504D444D && rd32(d + 8) == 8, "minidump: written, MDMP header, 8 streams");
+    uint32_t sz = 0, at = md_stream(d, n, 3, &sz);
+    int threads_ok = at && rd32(d + at) == 3 && rd32(d + at + 4) == 101;          // focus thread first
+    uint32_t ctx = at ? rd32(d + at + 4 + 44) : 0;                                  // its ThreadContext rva
+    threads_ok = threads_ok && ctx && rd64(d + ctx + 0xF8) == FK_MEM_BASE + 0x110   // Rip
+                 && rd64(d + ctx + 0x98) == FK_MEM_BASE + 0x1200;                   // Rsp
+    check(threads_ok, "minidump: threads, focus first, registers in the context");
+    at = md_stream(d, n, 6, &sz);
+    check(at && rd32(d + at) == 101 && rd32(d + at + 8) == 0xC0000005 && rd64(d + at + 24) == FK_MEM_BASE + 0x110,
+          "minidump: the crash as an access violation");
+    at = md_stream(d, n, 9, &sz);
+    int mem_ok = at && rd64(d + at) >= 1;
+    if (mem_ok) {                                       // each range's bytes are the fake memory's
+        uint64_t nr = rd64(d + at), data = rd64(d + at + 8);
+        for (uint64_t k = 0; k < nr && mem_ok; k++) {
+            uint64_t s = rd64(d + at + 16 + 16 * k), len = rd64(d + at + 24 + 16 * k);
+            for (uint64_t b = 0; b < len && mem_ok; b += 97)
+                mem_ok = data + b < n && d[data + b] == (uint8_t)((s + b - FK_MEM_BASE) * 7);
+            data += len;
+        }
+    }
+    check(mem_ok, "minidump: memory ranges hold the target's bytes");
+    at = md_stream(d, n, 7, &sz);
+    check(at && (rd32(d + at) & 0xFFFF) == 9 && !memcmp(d + at + 32, "AuthenticAMD", 12), "minidump: AMD64 system info");
+
+    // Heap: the whole readable mapping.
+    rc = dbg_write_minidump(path, 1, DBG_DUMP_DEFAULT_CAP, 0, NULL, NULL, NULL, err, sizeof(err));
+    f = fopen(path, "rb");
+    n = f ? fread(d, 1, sizeof(d), f) : 0;
+    if (f) fclose(f);
+    at = md_stream(d, n, 9, &sz);
+    check(rc == 0 && at && rd64(d + at) == 1 && rd64(d + at + 16) == FK_MEM_BASE && rd64(d + at + 24) == FK_MEM_SIZE
+          && md_stream(d, n, 6, &sz) == 0, "minidump with heap: the whole mapping, no exception stream");
+    // A cap smaller than the mapping keeps only the stacks and code.
+    struct dbg_dump_range *r = NULL;
+    int nr = 0;
+    uint64_t skipped = 0;
+    rc = dbg_dump_ranges(1, 0x800, &r, &nr, &skipped);
+    check(rc == 0 && nr >= 1 && skipped > 0 && r[0].end - r[0].start < FK_MEM_SIZE, "dump ranges: the cap leaves out a mapping");
+    free(r);
+    remove(path);
     dbg_detach();
 }
 
@@ -845,6 +918,7 @@ int main(void) {
     t_unmapped_needs_both_maps();
     t_dbregs_msrs_zero();
     t_fpu_write();
+    t_minidump();
     t_thread_events_not_stops();
     t_thread_event_during_step();
     t_thread_exit_bookkeeping();

@@ -118,6 +118,11 @@ typedef struct {
     uint32_t hc_operand, count;
 } vr_bp_cond;
 
+// Save Dump As: where the target writes the dump VS then reads back
+// (ps5_server.c points it at the payload's data directory).
+#define VR_MAX_DUMPS 4
+extern const char *vr_dump_dir;
+
 struct vr_session {
     vr_io      *io;
     vr_nmf      nmf;
@@ -171,6 +176,12 @@ struct vr_session {
     int         exc_win32_stage, exc_global_stage;   // -1: none
     vr_bp_cond  conds[VR_MAX_CONDS];
     int         nconds;
+    // Save Dump As: the dumps written for VS (keyed by the path VS chose) and
+    // the file transfers reading them back (DkmFileTransferStream objects).
+    struct { char vs_path[260], local[300]; int used; } dumps[VR_MAX_DUMPS];
+    struct { vr_uuid id; int dump, fd, used; uint32_t bufsize; } xfers[VR_MAX_DUMPS];
+    vr_event    last_fault;     // the crash the target is stopped on, if has_fault
+    int         has_fault;
 };
 
 // Lifecycle.  run() returns when VS closes the session; close() detaches.
@@ -192,6 +203,7 @@ void  vr_job_process_gone(vr_session *s, intptr_t exit_code);
 void  vr_start_step(vr_session *s, const vr_vsobj *stepper, int tid);
 void  vr_cancel_step(vr_session *s);
 void  vr_reply(vr_session *s, vr_msg *msg, vr_result *results);
+void  vr_dumps_release(vr_session *s);      // close transfers, delete the dumps written
 
 // Shared serializers.
 void  vr_write_runtime_ref(vr_session *s, vr_writer *w);

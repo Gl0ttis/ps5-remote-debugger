@@ -21,6 +21,9 @@
 #include "kern_rw_fast.h"
 #include "debug_state.h"
 #include "dbgcore.h"
+#include "dump.h"
+#include <sys/stat.h>
+#include <time.h>
 #include "gdbstub.h"
 
 static int gdb_handle_quit(int fd);
@@ -826,15 +829,100 @@ static int gdb_monitor_signals(int fd) {
     return gdb_monitor_reply(fd, out);
 }
 
+// "monitor dump [heap] [name]": a Windows minidump of the stopped process
+// (the one Visual Studio's Save Dump As writes) under gdb_dump_dir, to fetch
+// by FTP and open in Visual Studio or WinDbg.  Progress lines are sent as the
+// memory is read, so GDB does not time out waiting.
+const char *gdb_dump_dir = "/data/ps5-remote-debugger/dumps";
+
+static void gdb_dump_progress(void *ctx, uint64_t done, uint64_t total) {
+    int fd = *(int *)ctx;
+    char line[96], pkt[200];
+    int n = snprintf(line, sizeof(line), "  %llu of %llu MiB\n",
+                     (unsigned long long)(done >> 20), (unsigned long long)(total >> 20));
+    pkt[0] = 'O';
+    bin_to_hex((const uint8_t *)line, n, pkt + 1);
+    pkt[1 + 2 * n] = '\0';
+    int defer = gdb_out_defer;                     // now, not after the command
+    gdb_out_defer = 0;
+    gdb_send_packet(fd, pkt);
+    gdb_out_defer = defer;
+}
+
+static int gdb_monitor_dump(int fd, const char *args) {
+    if (!gdb_attached()) return gdb_monitor_reply(fd, "Not attached.\n");
+    int heap = 0;
+    char name[96] = "";
+    while (*args == ' ') args++;
+    if (strncmp(args, "heap", 4) == 0 && (args[4] == ' ' || args[4] == '\0')) {
+        heap = 1;
+        args += 4;
+        while (*args == ' ') args++;
+    }
+    size_t k = 0;                                  // a file name: plain characters only
+    for (const char *c = args; *c && k + 5 < sizeof(name); c++)
+        if ((*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z')
+            || *c == '-' || *c == '_' || *c == '.') name[k++] = *c;
+    name[k] = '\0';
+    if (!k || name[0] == '.') {
+        char proc[32] = "process";
+        struct dbg_proc *procs = NULL;
+        int n = dbg_processes(&procs);
+        for (int i = 0; i < n; i++)
+            if (procs[i].pid == dbg_pid()) snprintf(proc, sizeof(proc), "%s", procs[i].name);
+        free(procs);
+        for (char *c = proc; *c; c++) if (*c == ' ' || *c == '/') *c = '_';
+        snprintf(name, sizeof(name), "%s-%d-%ld%s", proc, dbg_pid(), (long)time(NULL), heap ? "-heap" : "");
+    }
+    if (!strstr(name, ".dmp")) strncat(name, ".dmp", sizeof(name) - strlen(name) - 1);
+    char path[256], msg[256];
+    mkdir(gdb_dump_dir, 0777);
+    snprintf(path, sizeof(path), "%s/%s", gdb_dump_dir, name);
+    // The crash the process is stopped on, if any.
+    struct dbg_dump_exc x, *exc = NULL;
+    const struct dbg_stop *st = &gdb_last_stop;
+    if (st->kind == DBG_STOPPED && st->reason == DBG_R_SIGNAL && st->sig != 2 && st->sig != 17) {
+        uint8_t r[DBG_REG_SIZE];
+        x.lwp = st->lwp;
+        x.sig = st->sig;
+        x.si_code = st->si_code;
+        x.fault_addr = st->si_addr;
+        x.ip = dbg_get_regs(st->lwp, r) == 0 ? *(uint64_t *)(r + DBG_REG_RIP) : st->addr;
+        exc = &x;
+    }
+    char head[320];
+    snprintf(head, sizeof(head), "Writing %s%s...\n", path, heap ? " (with heap)" : "");
+    {
+        char pkt[700];
+        int n = (int)strlen(head);
+        pkt[0] = 'O';
+        bin_to_hex((const uint8_t *)head, n, pkt + 1);
+        pkt[1 + 2 * n] = '\0';
+        int defer = gdb_out_defer;
+        gdb_out_defer = 0;
+        gdb_send_packet(fd, pkt);
+        gdb_out_defer = defer;
+    }
+    int rc = dbg_write_minidump(path, heap, DBG_DUMP_DEFAULT_CAP, gdb_target_lwp(), exc,
+                                gdb_dump_progress, &fd, msg, sizeof(msg));
+    char out[700];
+    if (rc != 0) snprintf(out, sizeof(out), "Dump failed: %s\n", msg);
+    else snprintf(out, sizeof(out), "Wrote %s: %s.\nFetch it by FTP; it opens in Visual Studio or WinDbg.\n", path, msg);
+    return gdb_monitor_reply(fd, out);
+}
+
 static int gdb_handle_qRcmd(int fd, const char *hexcmd) {
     char cmd[128];
     int n = hex_to_bin(hexcmd, (uint8_t *)cmd, (int)sizeof(cmd) - 1);
     if (n < 0) return gdb_send_error(fd, 1);
     cmd[n] = '\0';
     if (strcmp(cmd, "signals") == 0) return gdb_monitor_signals(fd);
+    if (strcmp(cmd, "dump") == 0 || strncmp(cmd, "dump ", 5) == 0) return gdb_monitor_dump(fd, cmd + 4);
     if (strcmp(cmd, "help") == 0)
-        return gdb_monitor_reply(fd, "monitor signals  how each crash signal of the current thread"
-                                     " would be handled (the program's handler, or a crash)\n");
+        return gdb_monitor_reply(fd, "monitor signals              how each crash signal of the current thread"
+                                     " would be handled (the program's handler, or a crash)\n"
+                                     "monitor dump [heap] [name]   write a Windows minidump of the stopped process"
+                                     " on the PS5 (" "/data/ps5-remote-debugger/dumps), with its memory if heap\n");
     return gdb_monitor_reply(fd, "Unknown monitor command; try \"monitor help\".\n");
 }
 

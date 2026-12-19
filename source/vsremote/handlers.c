@@ -10,6 +10,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <sys/stat.h>
 
 static void *msg_alloc(vr_msg *m, size_t n) {
     void *p = vr_arena_alloc(&m->arena, n);
@@ -426,6 +430,132 @@ static vr_result h_managed_thread(vr_session *s, vr_node *op, vr_msg *m) { retur
 static vr_result h_thread_display(vr_session *s, vr_node *op, vr_msg *m) { return vr_status(VR_E_NO_DISPLAY_PROPERTIES); }
 static vr_result h_ok(vr_session *s, vr_node *op, vr_msg *m) { return vr_status(VR_S_OK); }
 static vr_result h_notimpl(vr_session *s, vr_node *op, vr_msg *m) { return vr_status(VR_E_NOTIMPL); }
+
+// ---- Save Dump As ----
+//
+// WriteDump asks for a minidump at a path on the remote machine (e.g.
+// %TEMP%\DebuggerTempDump{GUID}.dmp); VS then reads the file back through a
+// DkmFileTransferStream (ReadFirst, ReadNext) and deletes it (DeleteFile).
+// The dump is written under vr_dump_dir, named after the path's last
+// component; only files written this way are read or deleted.
+
+const char *vr_dump_dir = "/data/ps5-remote-debugger/dumps";
+
+static void dump_forget(vr_session *s, int d) {
+    for (int i = 0; i < VR_MAX_DUMPS; i++)
+        if (s->xfers[i].used && s->xfers[i].dump == d) {
+            if (s->xfers[i].fd >= 0) close(s->xfers[i].fd);
+            s->xfers[i].used = 0;
+        }
+    unlink(s->dumps[d].local);
+    s->dumps[d].used = 0;
+}
+
+void vr_dumps_release(vr_session *s) {
+    for (int d = 0; d < VR_MAX_DUMPS; d++)
+        if (s->dumps[d].used) dump_forget(s, d);
+}
+
+static vr_result h_write_dump(vr_session *s, vr_node *op, vr_msg *m) {
+    vr_node *p = vr_find(op, "Path");
+    if (!s->attached || !s->target->ops->write_dump || !p || p->value.kind != VR_V_STR
+        || p->value.len >= sizeof(s->dumps[0].vs_path)) return vr_status(VR_E_FAIL);
+    int heap = vr_get_int(vr_find(op, "DumpType"), 0) != 0;
+    vr_uuid tu;
+    int tid = vr_get_uuid(vr_path(op, "TargetThread", "UniqueId", NULL), &tu) ? -1 : vr_thread_tid(s, &tu);
+    // The file name: the path's last component, plain characters only.
+    const char *name = (const char *)p->value.data;
+    for (size_t i = 0; i < p->value.len; i++)
+        if (p->value.data[i] == '\\' || p->value.data[i] == '/') name = (const char *)p->value.data + i + 1;
+    char clean[128];
+    size_t k = 0;
+    for (const char *c = name; c < (const char *)p->value.data + p->value.len && k + 1 < sizeof(clean); c++)
+        if ((*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z')
+            || *c == '{' || *c == '}' || *c == '-' || *c == '_' || *c == '.') clean[k++] = *c;
+    clean[k] = '\0';
+    if (!k || clean[0] == '.') snprintf(clean, sizeof(clean), "dump.dmp");
+    int d = -1;
+    for (int i = 0; i < VR_MAX_DUMPS && d < 0; i++) if (!s->dumps[i].used) d = i;
+    if (d < 0) { vr_log("  [DUMP] too many dumps in flight"); return vr_status(VR_E_FAIL); }
+    mkdir(vr_dump_dir, 0777);
+    snprintf(s->dumps[d].local, sizeof(s->dumps[d].local), "%s/%s", vr_dump_dir, clean);
+    memcpy(s->dumps[d].vs_path, p->value.data, p->value.len);
+    s->dumps[d].vs_path[p->value.len] = '\0';
+    char why[256] = "";
+    vr_log("  [DUMP] %s dump of thread %#x to %s", heap ? "heap" : "mini", tid, s->dumps[d].local);
+    if (s->target->ops->write_dump(s->target, s->proc.pid, s->dumps[d].local, heap, tid,
+                                   s->has_fault ? &s->last_fault : NULL, why, sizeof(why))) {
+        vr_log("  [DUMP] failed: %s", why);
+        return vr_status(VR_E_FAIL);
+    }
+    vr_log("  [DUMP] written: %s", why);
+    s->dumps[d].used = 1;
+    return vr_status(VR_S_OK);
+}
+
+typedef struct { uint8_t *data; size_t n; int first; uint64_t mtime, size; } chunk_ctx;
+
+static void fill_chunk(vr_session *s, vr_writer *w, void *ctx) {
+    chunk_ctx *c = (chunk_ctx *)ctx;
+    vr_w_leaf_bytes(w, "ContentBuffer", c->data, c->n);
+    if (c->first) {
+        vr_w_leaf_u64(w, "LastWriteTime", c->mtime);
+        vr_w_leaf_u64(w, "TotalFileSize", c->size);
+    }
+}
+
+static vr_result read_chunk(vr_session *s, vr_node *op, vr_msg *m, int first) {
+    vr_uuid id;
+    if (vr_get_uuid(vr_find(op, "FileTransferStream"), &id)) return vr_status(VR_E_FAIL);
+    int x = -1;
+    for (int i = 0; i < VR_MAX_DUMPS; i++) if (s->xfers[i].used && same_uuid(&s->xfers[i].id, &id)) x = i;
+    if (x < 0) {                                  // not a dump of ours (e.g. Diagnostic Tools)
+        vr_log("  [INFO] %s: not a file of ours -> E_NOTIMPL", op->name);
+        return vr_status(VR_E_NOTIMPL);
+    }
+    chunk_ctx *c = (chunk_ctx *)msg_alloc(m, sizeof(chunk_ctx));
+    if (!c) return vr_status(VR_E_FAIL);
+    memset(c, 0, sizeof(*c));
+    if (first) {
+        if (s->xfers[x].fd >= 0) close(s->xfers[x].fd);
+        s->xfers[x].fd = open(s->dumps[s->xfers[x].dump].local, O_RDONLY);
+        int64_t bs = vr_get_int(vr_find(op, "BufferSize"), 0);
+        s->xfers[x].bufsize = bs > 0 && bs <= (1 << 20) ? (uint32_t)bs : (256u << 10);
+        struct stat st;
+        if (s->xfers[x].fd < 0 || fstat(s->xfers[x].fd, &st) != 0) return vr_status(VR_E_FAIL);
+        c->first = 1;
+        c->size = (uint64_t)st.st_size;
+        c->mtime = (uint64_t)st.st_mtime * 10000000ull + 116444736000000000ull;   // FILETIME
+    }
+    if (s->xfers[x].fd < 0) return vr_status(VR_E_FAIL);
+    c->data = (uint8_t *)vr_arena_alloc(&m->arena, s->xfers[x].bufsize);
+    if (!c->data) return vr_status(VR_E_FAIL);
+    ssize_t got = 0;
+    while ((size_t)got < s->xfers[x].bufsize) {
+        ssize_t r = read(s->xfers[x].fd, c->data + got, s->xfers[x].bufsize - (size_t)got);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        got += r;
+    }
+    c->n = (size_t)got;
+    return out(fill_chunk, c);
+}
+
+static vr_result h_read_first(vr_session *s, vr_node *op, vr_msg *m) { return read_chunk(s, op, m, 1); }
+static vr_result h_read_next(vr_session *s, vr_node *op, vr_msg *m)  { return read_chunk(s, op, m, 0); }
+
+static vr_result h_delete_file(vr_session *s, vr_node *op, vr_msg *m) {
+    vr_node *p = vr_find(op, "RemoteFilePath");
+    for (int d = 0; p && p->value.kind == VR_V_STR && d < VR_MAX_DUMPS; d++)
+        if (s->dumps[d].used && strlen(s->dumps[d].vs_path) == p->value.len
+            && !memcmp(s->dumps[d].vs_path, p->value.data, p->value.len)) {
+            vr_log("  [DUMP] %s read back; deleted", s->dumps[d].local);
+            dump_forget(s, d);
+            return vr_status(VR_S_OK);
+        }
+    vr_log("  [INFO] %s: not a file of ours -> E_NOTIMPL", op->name);
+    return vr_status(VR_E_NOTIMPL);
+}
 
 // VS's Diagnostic Tools deploy a Windows collector (a PE image) and read back a
 // .diagsession report through these.  Meaningless on a PS5: refused, and VS
@@ -1566,9 +1696,10 @@ static const struct { const char *name; vr_handler fn; } k_handlers[] = {
     {"IDkmDebuggerOverheadService167_GetDebuggerOverhead", h_notimpl},   // real msvsmon: E_NOTIMPL too
     {"IDkmMonitorDeploymentAgent_WriteFirst", h_no_deployment},
     {"IDkmMonitorDeploymentAgent_WriteNext", h_no_deployment},
-    {"IDkmMonitorDeploymentAgent_ReadFirst", h_no_deployment},
-    {"IDkmMonitorDeploymentAgent_ReadNext", h_no_deployment},
-    {"IDkmMonitorDeploymentAgent_DeleteFile", h_no_deployment},
+    {"IDkmMonitorDeploymentAgent_ReadFirst", h_read_first},
+    {"IDkmMonitorDeploymentAgent_ReadNext", h_read_next},
+    {"IDkmMonitorDeploymentAgent_DeleteFile", h_delete_file},
+    {"IDkmDumpWriter_WriteDump", h_write_dump},
     {"IDkmStopDebuggingOperations_Detach", h_detach},
     {"IDkmMemoryOperation_WriteMemory", h_write_memory},
     {"IDkmBreakpointConditionProcessor_SetHitCountCondition", h_set_hit_count},

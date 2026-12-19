@@ -310,6 +310,32 @@ static void t_monitor_signals(void) {
     dbg_detach();
 }
 
+// "monitor dump": a minidump written under gdb_dump_dir, progress sent as
+// output packets, the file a valid MDMP.
+static void t_monitor_dump(void) {
+    fresh_attached();
+    gdb_dump_dir = "/tmp/ps5rdbg_gdbdumps";
+    char cmd[128] = "qRcmd,", out[8192];
+    const char *c = "dump test1";
+    bin_to_hex((const uint8_t *)c, (int)strlen(c), cmd + 6);
+    cmd[6 + 2 * strlen(c)] = 0;
+    dispatch(cmd);
+    drain(out, sizeof(out));
+    FILE *f = fopen("/tmp/ps5rdbg_gdbdumps/test1.dmp", "rb");
+    uint8_t h[4] = {0};
+    if (f) { if (fread(h, 1, 4, f) != 4) h[0] = 0; fclose(f); }
+    check(strstr(out, "$O") && hex_has(strrchr(out, '$'), "Wrote /tmp/ps5rdbg_gdbdumps/test1.dmp")
+          && !memcmp(h, "MDMP", 4), "monitor dump: progress output, then the file written");
+    remove("/tmp/ps5rdbg_gdbdumps/test1.dmp");
+    dbg_detach();
+    c = "dump";
+    bin_to_hex((const uint8_t *)c, (int)strlen(c), cmd + 6);
+    cmd[6 + 8] = 0;
+    dispatch(cmd);
+    drain(out, sizeof(out));
+    check(hex_has(out, "Not attached"), "monitor dump: refused when not attached");
+}
+
 static void t_too_long(void) {
     fresh_attached();
     char buf[16];
@@ -394,7 +420,7 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
     {"failedattach", t_failed_attach}, {"teardown", t_teardown_failed_detach},
     {"unlocked", t_send_unlocked},
     {"mzero", t_m_zero}, {"toolong", t_too_long}, {"forget", t_disconnect_forgets},
-    {"quit", t_quit}, {"fpregs", t_fp_regs}, {"monitor", t_monitor_signals},
+    {"quit", t_quit}, {"fpregs", t_fp_regs}, {"monitor", t_monitor_signals}, {"mdump", t_monitor_dump},
 };
 
 // No arguments: every test; else the named ones.

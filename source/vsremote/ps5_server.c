@@ -15,6 +15,7 @@
 #include <stdarg.h>
 #include <poll.h>
 #include <sys/stat.h>
+#include <dirent.h>
 
 #include "sdk_shim.h"
 #include "vsremote.h"
@@ -308,9 +309,25 @@ static void *listener(void *arg) {
     return NULL;
 }
 
+// Save Dump As files left by an earlier run (VS deletes each after reading
+// it back; a session that ended first leaves it).  `monitor dump` files stay.
+static void remove_stale_dumps(void) {
+    DIR *d = opendir(vr_dump_dir);
+    if (!d) return;
+    struct dirent *e;
+    char path[400];
+    while ((e = readdir(d)) != NULL)
+        if (strncmp(e->d_name, "DebuggerTempDump", 16) == 0) {
+            snprintf(path, sizeof(path), "%s/%s", vr_dump_dir, e->d_name);
+            unlink(path);
+        }
+    closedir(d);
+}
+
 void *vsremote_server_thread(void *arg) {
     (void)arg;
     log_open();
+    remove_stale_dumps();
 
     pthread_t t;
     if (pthread_create(&t, NULL, vsremote_discovery_thread, NULL) == 0) pthread_detach(t);

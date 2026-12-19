@@ -43,6 +43,7 @@ struct ptrace_xstate_info { uint64_t xsave_mask; uint32_t xsave_len; };
 #define PT_SETDBREGS    38
 
 #define KERNEL_ADDRESS_ALLPROC     0
+uint32_t kernel_get_fw_version(void);
 #define KERNEL_OFFSET_PROC_P_PID   0xBC
 
 // The process calls the payload makes, faked.
