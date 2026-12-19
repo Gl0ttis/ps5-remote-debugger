@@ -145,8 +145,8 @@ the process is stopped.
   $ gdb -c astro.core
   ```
 
-  `monitor dump [heap] [name]` writes a minidump the same way. `remote get`
-  and `remote delete` work in the dumps folder only. The files can also be
+  `monitor dump [heap] [name]` writes a minidump the same way.
+  `remote delete` works in the dumps folder only. The files can also be
   fetched by FTP.
 - **What a heap dump holds:** stacks and code first, then the process's
   ordinary memory, then memory the GPU can access, smallest region first,

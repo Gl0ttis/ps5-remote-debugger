@@ -303,10 +303,12 @@ static int gdb_handle_qsProcessInfo(int fd) {
 
 // ---- qXfer objects: modules, exports, threads ----
 //
-// qXfer:libraries:read is GDB's standard <library-list>; each <library> also
-// carries attributes GDB ignores but other clients use: size, handle and the
-// .eh_frame_hdr location for unwinding.  qXfer:threads:read gives the
-// thread names.
+// qXfer:libraries:read is GDB's standard <library-list> of every module but
+// the first, which qXfer:exec-file:read names as the executable; GDB reads
+// both kinds through vFile as images built from memory (modelf.h).  Each
+// <library> also carries attributes GDB ignores but other clients use: size,
+// handle and the .eh_frame_hdr location for unwinding.  qXfer:threads:read
+// gives the thread names.
 
 
 struct gdb_strbuf {
