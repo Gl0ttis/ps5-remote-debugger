@@ -158,6 +158,49 @@ int dbg_dump_ranges(int heap, uint64_t cap, struct dbg_dump_range **out, int *co
     return 0;
 }
 
+// ---- memory, written chunk by chunk (minidumps and cores) ----
+
+// The ranges' bytes, in order, at fp's position; unreadable bytes are written
+// as zeros and counted in *unreadable.  dbg_lock is released now and then so
+// the other front end's checks run.  0 = written; else -1 with err set.
+static int write_memory(FILE *fp, const struct dbg_dump_range *ranges, int nr, uint64_t total,
+                        dbg_dump_progress progress, void *ctx, uint64_t *unreadable,
+                        char *err, size_t errlen) {
+    uint8_t *chunk = (uint8_t *)malloc(CHUNK);
+    if (!chunk) { snprintf(err, errlen, "out of memory"); return -1; }
+    uint64_t done = 0, since_unlock = 0;
+    *unreadable = 0;
+    for (int i = 0; i < nr; i++) {
+        for (uint64_t a = ranges[i].start; a < ranges[i].end; ) {
+            uint64_t n = ranges[i].end - a < CHUNK ? ranges[i].end - a : CHUNK;
+            uint64_t got = dbg_read_mem(a, chunk, n);
+            if (got < n) { memset(chunk + got, 0, (size_t)(n - got)); *unreadable += n - got; }
+            if (fwrite(chunk, 1, (size_t)n, fp) != (size_t)n) {
+                snprintf(err, errlen, "write failed: %s", strerror(errno));
+                free(chunk);
+                return -1;
+            }
+            a += n;
+            done += n;
+            since_unlock += n;
+            if (since_unlock >= UNLOCK_EVERY) {
+                since_unlock = 0;
+                if (progress) progress(ctx, done, total);
+                dbg_unlock();
+                dbg_lock();
+                if (!dbg_attached()) {
+                    snprintf(err, errlen, "the session ended while dumping");
+                    free(chunk);
+                    return -1;
+                }
+            }
+        }
+    }
+    if (progress) progress(ctx, done, total);
+    free(chunk);
+    return 0;
+}
+
 // ---- minidump ----
 
 typedef struct { uint8_t *p; size_t n, cap; int oom; } buf;
@@ -273,7 +316,6 @@ int dbg_write_minidump(const char *path, int heap, uint64_t cap, int focus_lwp,
     void *rawmap = NULL;
     struct dbg_dump_range *ranges = NULL;
     uint32_t *mod_name = NULL, *thr_name = NULL;
-    uint8_t *chunk = NULL;
     buf hdr = {0}, strs = {0}, ctxs = {0}, s_threads = {0}, s_names = {0}, s_mods = {0}, s_meminfo = {0},
         s_exc = {0}, s_sys = {0}, s_misc = {0}, s_mem = {0};
     if (err && errlen) err[0] = '\0';
@@ -495,29 +537,9 @@ int dbg_write_minidump(const char *path, int heap, uint64_t cap, int focus_lwp,
         if (parts[i]->n && fwrite(parts[i]->p, 1, parts[i]->n, fp) != parts[i]->n)
             FAIL("write failed: %s", strerror(errno));
 
-    // The memory, chunk by chunk; unreadable bytes stay zero.
-    chunk = (uint8_t *)malloc(CHUNK);
-    if (!chunk) FAIL("out of memory");
-    uint64_t done = 0, since_unlock = 0, unreadable = 0;
-    for (int i = 0; i < nr; i++) {
-        for (uint64_t a = ranges[i].start; a < ranges[i].end; ) {
-            uint64_t n = ranges[i].end - a < CHUNK ? ranges[i].end - a : CHUNK;
-            uint64_t got = dbg_read_mem(a, chunk, n);
-            if (got < n) { memset(chunk + got, 0, (size_t)(n - got)); unreadable += n - got; }
-            if (fwrite(chunk, 1, (size_t)n, fp) != (size_t)n) FAIL("write failed: %s", strerror(errno));
-            a += n;
-            done += n;
-            since_unlock += n;
-            if (since_unlock >= UNLOCK_EVERY) {                // let the other front end's checks run
-                since_unlock = 0;
-                if (progress) progress(ctx, done, total);
-                dbg_unlock();
-                dbg_lock();
-                if (!dbg_attached()) FAIL("the session ended while dumping");
-            }
-        }
-    }
-    if (progress) progress(ctx, done, total);
+    // The memory; unreadable bytes stay zero.
+    uint64_t unreadable = 0;
+    if (write_memory(fp, ranges, nr, total, progress, ctx, &unreadable, err, errlen) != 0) goto out;
     if (fclose(fp) != 0) { fp = NULL; FAIL("write failed: %s", strerror(errno)); }
     fp = NULL;
     snprintf(err, errlen, "%llu bytes of memory in %d ranges, %llu left out by the size cap, %llu unreadable",
@@ -527,11 +549,259 @@ int dbg_write_minidump(const char *path, int heap, uint64_t cap, int focus_lwp,
 out:
     if (fp) { fclose(fp); remove(path); }
 done:
-    free(chunk);
     free(mod_name); free(thr_name);
     free(lwps); free(th); free(mods); free(names); free(rawmap); free(ranges);
     buf *all[] = {&hdr, &strs, &ctxs, &s_threads, &s_names, &s_mods, &s_meminfo, &s_exc, &s_sys, &s_misc, &s_mem};
     for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) free(all[i]->p);
+    return rc;
+#undef FAIL
+}
+
+// ---- ELF core (GDB) ----
+//
+// The layout of a Linux x86-64 core, which stock GDBs read: an ELF header,
+// one PT_NOTE and one PT_LOAD per memory range, the notes, then the memory
+// page-aligned.  Notes: NT_PRPSINFO, per thread NT_PRSTATUS
+// (crash thread first) + NT_FPREGSET + NT_X86_XSTATE, NT_SIGINFO for a
+// crash, and NT_FILE naming each module's address range.
+
+#define NT_PRSTATUS    1
+#define NT_FPREGSET    2
+#define NT_PRPSINFO    3
+#define NT_X86_XSTATE  0x202
+#define NT_SIGINFO     0x53494749
+#define NT_FILE        0x46494c45
+#define CORE_PAGE      0x1000ull
+#define XSTATE_SIZE    832           // legacy area, XSAVE header, ymmh (AVX)
+
+// A note: namesz, descsz, type, the name ("CORE", or "LINUX" for the XSAVE
+// state, as readers expect) padded to 4, the descriptor padded to 4.
+static void put_note_named(buf *b, const char *name, uint32_t type, const void *desc, size_t n) {
+    size_t nl = strlen(name) + 1;
+    put32(b, (uint32_t)nl);
+    put32(b, (uint32_t)n);
+    put32(b, type);
+    put(b, name, nl);
+    if (nl % 4) put(b, NULL, 4 - nl % 4);
+    put(b, desc, n);
+    if (n % 4) put(b, NULL, 4 - n % 4);
+}
+
+static void put_note(buf *b, uint32_t type, const void *desc, size_t n) {
+    put_note_named(b, "CORE", type, desc, n);
+}
+
+// A FreeBSD (PS5) signal number as Linux numbers it (cores are read with
+// Linux numbering).
+static int linux_signo(int sig) {
+    static const unsigned char map[32] = {
+        0, 1, 2, 3, 4, 5, 6, 0 /* EMT */, 8, 9, 7 /* BUS */, 11, 31 /* SYS */, 13, 14, 15,
+        23 /* URG */, 19 /* STOP */, 20 /* TSTP */, 18 /* CONT */, 17 /* CHLD */, 21, 22, 29 /* IO */,
+        24, 25, 26, 27, 28, 0 /* INFO */, 10 /* USR1 */, 12 /* USR2 */};
+    return sig > 0 && sig < 32 ? map[sig] : 0;
+}
+
+static void core_prstatus(buf *b, int pid, int tid, int cursig, const uint8_t r[DBG_REG_SIZE],
+                          const struct dbg_fpu *f) {
+    uint8_t d[336];
+    memset(d, 0, sizeof(d));
+    int32_t i32;
+    i32 = cursig; memcpy(d + 0, &i32, 4);                   // pr_info.si_signo
+    int16_t cs16 = (int16_t)cursig; memcpy(d + 12, &cs16, 2);  // pr_cursig
+    i32 = tid; memcpy(d + 32, &i32, 4);                     // pr_pid: the thread
+    i32 = pid; memcpy(d + 40, &i32, 4);                     // pr_pgrp
+    // pr_reg (user_regs_struct): r15 r14 r13 r12 rbp rbx r11 r10 r9 r8 rax
+    // rcx rdx rsi rdi orig_rax rip cs eflags rsp ss fs_base gs_base ds es fs gs
+    uint64_t v[27];
+    static const int gp[] = {DBG_REG_R15, DBG_REG_R14, DBG_REG_R13, DBG_REG_R12, DBG_REG_RBP, DBG_REG_RBX,
+                             DBG_REG_R11, DBG_REG_R10, DBG_REG_R9, DBG_REG_R8, DBG_REG_RAX, DBG_REG_RCX,
+                             DBG_REG_RDX, DBG_REG_RSI, DBG_REG_RDI};
+    for (int i = 0; i < 15; i++) memcpy(&v[i], r + gp[i], 8);
+    v[15] = ~0ull;                                          // orig_rax: not in a system call
+    memcpy(&v[16], r + DBG_REG_RIP, 8);
+    memcpy(&v[17], r + DBG_REG_CS, 8);
+    memcpy(&v[18], r + DBG_REG_RFLAGS, 8);
+    memcpy(&v[19], r + DBG_REG_RSP, 8);
+    memcpy(&v[20], r + DBG_REG_SS, 8);
+    v[21] = f->fs_base;
+    v[22] = f->gs_base;
+    uint16_t seg;
+    memcpy(&seg, r + DBG_REG_DS, 2); v[23] = seg;
+    memcpy(&seg, r + DBG_REG_ES, 2); v[24] = seg;
+    memcpy(&seg, r + DBG_REG_FS, 2); v[25] = seg;
+    memcpy(&seg, r + DBG_REG_GS, 2); v[26] = seg;
+    for (int i = 0; i < 27; i++)                            // little endian
+        for (int k = 0; k < 8; k++) d[112 + 8 * i + k] = (uint8_t)(v[i] >> (8 * k));
+    i32 = 1; memcpy(d + 328, &i32, 4);                      // pr_fpvalid
+    put_note(b, NT_PRSTATUS, d, sizeof(d));
+}
+
+int dbg_write_core(const char *path, int heap, uint64_t cap, int focus_lwp,
+                   const struct dbg_dump_exc *exc, dbg_dump_progress progress, void *ctx,
+                   char *err, size_t errlen) {
+#define FAIL(...) do { snprintf(err, errlen, __VA_ARGS__); goto out; } while (0)
+    int rc = -1, pid = dbg_pid();
+    FILE *fp = NULL;
+    int *lwps = NULL, nt = 0, nmod = 0, nr = 0;
+    struct dbg_module *mods = NULL;
+    struct dbg_dump_range *ranges = NULL;
+    buf notes = {0}, hdr = {0};
+    if (err && errlen) err[0] = '\0';
+    if (!dbg_attached() || dbg_running()) FAIL("not attached to a stopped process");
+
+    nt = dbg_threads(&lwps);
+    if (nt <= 0) FAIL("no threads");
+    for (int i = 1; i < nt; i++)                            // the crash (or current) thread first
+        if (lwps[i] == focus_lwp) { lwps[i] = lwps[0]; lwps[0] = focus_lwp; }
+    uint64_t skipped = 0;
+    if (dbg_dump_ranges(heap, cap, &ranges, &nr, &skipped) != 0) FAIL("cannot read the memory map");
+    // Page-aligned (the ranges lie in mapped pages: the PS5's are 16 KiB).
+    {
+        range_list l = {ranges, nr, nr};
+        for (int i = 0; i < nr; i++) {
+            ranges[i].start &= ~(CORE_PAGE - 1);
+            ranges[i].end = (ranges[i].end + CORE_PAGE - 1) & ~(CORE_PAGE - 1);
+        }
+        merge_ranges(&l);
+        nr = l.n;
+    }
+    nmod = dbg_modules(pid, &mods);
+    if (nmod < 0) nmod = 0;
+
+    // NT_PRPSINFO.
+    {
+        uint8_t d[136];
+        memset(d, 0, sizeof(d));
+        d[0] = 3;                                           // pr_state: stopped
+        d[1] = 't';                                         // pr_sname: traced
+        int32_t i32 = pid;
+        memcpy(d + 24, &i32, 4);                            // pr_pid
+        char name[32] = "process";
+        struct dbg_proc *procs = NULL;
+        int n = dbg_processes(&procs);
+        for (int i = 0; i < n; i++) if (procs[i].pid == pid) snprintf(name, sizeof(name), "%s", procs[i].name);
+        free(procs);
+        strncpy((char *)d + 40, name, 15);                  // pr_fname
+        strncpy((char *)d + 56, name, 79);                  // pr_psargs
+        put_note(&notes, NT_PRPSINFO, d, sizeof(d));
+    }
+    // Threads.
+    int cursig = exc ? linux_signo(exc->sig) : 0;
+    for (int i = 0; i < nt; i++) {
+        uint8_t r[DBG_REG_SIZE];
+        struct dbg_fpu f;
+        memset(r, 0, sizeof(r));
+        memset(&f, 0, sizeof(f));
+        dbg_get_regs(lwps[i], r);
+        dbg_get_fpu(lwps[i], &f);
+        core_prstatus(&notes, pid, lwps[i], cursig, r, &f);
+        if (i == 0 && exc) {                                // NT_SIGINFO of the crash
+            uint8_t si[128];
+            memset(si, 0, sizeof(si));
+            int32_t v = cursig;
+            memcpy(si, &v, 4);
+            v = exc->si_code;
+            if (exc->sig == 8 && (v == 1 || v == 2)) v = 3 - v;   // FPE_INTOVF/INTDIV swap places
+            memcpy(si + 8, &v, 4);
+            memcpy(si + 16, &exc->fault_addr, 8);           // si_addr
+            put_note(&notes, NT_SIGINFO, si, sizeof(si));
+        }
+        put_note(&notes, NT_FPREGSET, f.fx, 512);
+        uint8_t xs[XSTATE_SIZE];
+        memset(xs, 0, sizeof(xs));
+        memcpy(xs, f.fx, 512);
+        uint64_t xcr0 = DBG_XFEATURE_X87 | DBG_XFEATURE_SSE | DBG_XFEATURE_AVX;
+        memcpy(xs + 464, &xcr0, 8);                         // where Linux keeps XCR0 (sw_reserved)
+        uint64_t bv = f.present & xcr0;
+        memcpy(xs + 512, &bv, 8);                           // XSAVE header: xstate_bv
+        memcpy(xs + 576, f.ymmh, 256);
+        put_note_named(&notes, "LINUX", NT_X86_XSTATE, xs, sizeof(xs));
+    }
+    // NT_FILE: count, page size, then (start, end, file page) per entry and
+    // the names.
+    if (nmod > 0) {
+        buf d = {0};
+        put64(&d, (uint64_t)nmod);
+        put64(&d, CORE_PAGE);
+        for (int i = 0; i < nmod; i++) {
+            put64(&d, mods[i].base);
+            put64(&d, mods[i].base + mods[i].size);
+            put64(&d, 0);
+        }
+        for (int i = 0; i < nmod; i++) put(&d, mods[i].path, strlen(mods[i].path) + 1);
+        if (!d.oom) put_note(&notes, NT_FILE, d.p, d.n);
+        free(d.p);
+    }
+
+    // ELF header and program headers.
+    uint64_t phnum = 1 + (uint64_t)nr;
+    if (phnum >= 0xFFFF) FAIL("too many memory ranges");
+    uint64_t notes_off = 64 + 56 * phnum;
+    uint64_t data_off = (notes_off + notes.n + CORE_PAGE - 1) & ~(CORE_PAGE - 1);
+    uint64_t total = 0;
+    for (int i = 0; i < nr; i++) total += ranges[i].end - ranges[i].start;
+    put(&hdr, "\x7f" "ELF", 4);
+    uint8_t ident[12] = {2 /* 64-bit */, 1 /* LE */, 1 /* version */, 0 /* SYSV */};
+    put(&hdr, ident, 12);
+    put16(&hdr, 4);                                         // ET_CORE
+    put16(&hdr, 62);                                        // EM_X86_64
+    put32(&hdr, 1);
+    put64(&hdr, 0);                                         // e_entry
+    put64(&hdr, 64);                                        // e_phoff
+    put64(&hdr, 0);                                         // e_shoff
+    put32(&hdr, 0);                                         // e_flags
+    put16(&hdr, 64);                                        // e_ehsize
+    put16(&hdr, 56);                                        // e_phentsize
+    put16(&hdr, (uint16_t)phnum);
+    put16(&hdr, 64);                                        // e_shentsize
+    put16(&hdr, 0);
+    put16(&hdr, 0);
+    // PT_NOTE.
+    put32(&hdr, 4);
+    put32(&hdr, 0);
+    put64(&hdr, notes_off);
+    put64(&hdr, 0);
+    put64(&hdr, 0);
+    put64(&hdr, notes.n);
+    put64(&hdr, 0);
+    put64(&hdr, 4);
+    // PT_LOAD per range.
+    uint64_t off = data_off;
+    for (int i = 0; i < nr; i++) {
+        uint64_t len = ranges[i].end - ranges[i].start;
+        uint16_t pr = ranges[i].prot;
+        put32(&hdr, 1);
+        put32(&hdr, (uint32_t)(((pr & 1) ? 4 : 0) | ((pr & 2) ? 2 : 0) | ((pr & 4) ? 1 : 0)));
+        put64(&hdr, off);
+        put64(&hdr, ranges[i].start);
+        put64(&hdr, 0);
+        put64(&hdr, len);
+        put64(&hdr, len);
+        put64(&hdr, CORE_PAGE);
+        off += len;
+    }
+    if (hdr.oom || notes.oom) FAIL("out of memory");
+
+    fp = fopen(path, "wb");
+    if (!fp) FAIL("cannot create %s: %s", path, strerror(errno));
+    if (fwrite(hdr.p, 1, hdr.n, fp) != hdr.n || fwrite(notes.p, 1, notes.n, fp) != notes.n)
+        FAIL("write failed: %s", strerror(errno));
+    for (uint64_t pad = data_off - notes_off - notes.n; pad; pad--)
+        if (fputc(0, fp) == EOF) FAIL("write failed: %s", strerror(errno));
+    uint64_t unreadable = 0;
+    if (write_memory(fp, ranges, nr, total, progress, ctx, &unreadable, err, errlen) != 0) goto out;
+    if (fclose(fp) != 0) { fp = NULL; FAIL("write failed: %s", strerror(errno)); }
+    fp = NULL;
+    snprintf(err, errlen, "%d threads, %llu bytes of memory in %d ranges, %llu left out by the size cap,"
+             " %llu unreadable", nt, (unsigned long long)total, nr, (unsigned long long)skipped,
+             (unsigned long long)unreadable);
+    rc = 0;
+    goto done;
+out:
+    if (fp) { fclose(fp); remove(path); }
+done:
+    free(lwps); free(mods); free(ranges);
+    free(notes.p); free(hdr.p);
     return rc;
 #undef FAIL
 }

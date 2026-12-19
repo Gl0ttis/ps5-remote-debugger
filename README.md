@@ -38,6 +38,10 @@ versions are untested.
 - **Run control:** continue, interrupt (Ctrl+C / Break All), single step;
   in VS also Step Over, Step Out, conditional breakpoints, hit counts and
   tracepoints.
+- **Dumps** of the stopped process: Windows minidumps (VS **Save Dump As**,
+  GDB `monitor dump`) that open in Visual Studio and WinDbg, and ELF cores
+  (GDB `monitor core`) that open with `gdb -c`. With heap they hold the
+  process's memory up to 2 GB (see [Dumps](#dumps)).
 - **Inspection:** threads with their names, registers (general purpose, x87,
   SSE, AVX, fs/gs base), memory, loaded modules; in VS also call stacks for
   every thread, unwound with the modules' DWARF unwind data.
@@ -93,6 +97,10 @@ $ gdb
   `set $xmm1.v4_float[0] = 42.5`, `set $ymm1.v8_float[5] = 7`,
   `set $mxcsr = 0x1f80`, `set $st0 = 2.5`. Segment registers and fs/gs base
   are read-only.
+- `monitor core [heap] [name]` writes an ELF core of the stopped process on
+  the PS5, `monitor dump [heap] [name]` a Windows minidump; `remote get`
+  copies either to the PC (see [Dumps](#dumps)).
+- `monitor help` lists the monitor commands.
 
 ### Visual Studio
 
@@ -108,6 +116,43 @@ $ gdb
 
 See [source/vsremote/README.md](source/vsremote/README.md) for details
 (Set Next Statement, editing registers, data breakpoints, exceptions).
+
+### Dumps
+
+A dump is written on the PS5, in `/data/ps5-remote-debugger/dumps`, while
+the process is stopped.
+
+- **Visual Studio:** Break All, then **Debug > Save Dump As**. "Minidump"
+  holds the threads, their stacks and the code around each thread's
+  position; "Minidump with Heap" also the process's memory. VS copies the
+  file to the PC and the payload deletes its copy. Open it with
+  **File > Open > File**, then **Debug with Native Only**.
+- **GDB**, the same as a minidump or as an ELF core:
+
+  ```
+  (gdb) monitor core heap astro.core
+  Wrote /data/ps5-remote-debugger/dumps/astro.core: 48 threads, 2067644416 bytes of memory ...
+  (gdb) remote get /data/ps5-remote-debugger/dumps/astro.core astro.core
+  (gdb) remote delete /data/ps5-remote-debugger/dumps/astro.core
+  $ gdb -c astro.core
+  ```
+
+  `monitor dump [heap] [name]` writes a minidump the same way. `remote get`
+  and `remote delete` work in the dumps folder only. The files can also be
+  fetched by FTP.
+- **What a heap dump holds:** stacks and code first, then the process's
+  ordinary memory, then memory the GPU can access, smallest region first,
+  until 2 GB. A game maps far more than that, mostly graphics memory; what
+  was left out is reported. Unreadable bytes are zeros.
+- **Time:** the process stays stopped while its dump is written, about
+  2 minutes for a 2 GB heap dump of a game. Copying it with `remote get`
+  takes about 3 more minutes.
+- **Reading a dump:** registers (vector and x87 ones included), memory,
+  disassembly, every thread and, for a crash, its signal and fault address
+  (`$_siginfo` in GDB). Call stacks past the first frame are guesses in VS:
+  PS5 modules have no Windows unwind data. A core lists each module's
+  address range (`info proc mappings`); GDB warns that it cannot open those
+  files, which only matters if you want their symbols.
 
 ### Function names
 
@@ -206,6 +251,7 @@ release. Merges to `main` are released by semantic-release from the
 | Path | What |
 |---|---|
 | `source/dbgcore.c` | the debug session: ptrace, debug registers, breakpoints, stepping, detach |
+| `source/dump.c` | dumps: Windows minidumps and ELF cores of the stopped process |
 | `source/gdbstub.c` | GDB remote protocol server |
 | `source/vsremote/` | Visual Studio remote debugger server |
 | `source/platform.c`, `source/kern_dbreg.c`, `source/vmmap.c`, `source/kernel_locked.c` | the PS5 side: privileges, process memory and memory map, kernel thread state |

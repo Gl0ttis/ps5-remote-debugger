@@ -458,6 +458,71 @@ static void t_minidump(void) {
     dbg_detach();
 }
 
+// An ELF core: header, the crash thread's NT_PRSTATUS first (signal,
+// registers), NT_SIGINFO, NT_FILE, and PT_LOADs holding the target's bytes.
+static void t_core(void) {
+    attach();
+    for (int i = 0; i < 3; i++) {
+        uint64_t sp = FK_MEM_BASE + 0x1000 + 0x200 * (uint64_t)i;
+        memcpy(fk.lwp[i].regs + 0xA0, &sp, 8);
+    }
+    for (int i = 0; i < FK_MEM_SIZE; i++) fk.mem[i] = (uint8_t)(i * 7);
+    const char *path = "/tmp/ps5rdbg_test.core";
+    char err[256];
+    struct dbg_dump_exc x = {102, 10 /* FreeBSD SIGBUS */, 1, FK_MEM_BASE + 0x110, 0x1234};
+    int rc = dbg_write_core(path, 0, DBG_DUMP_DEFAULT_CAP, 102, &x, NULL, NULL, err, sizeof(err));
+    FILE *f = fopen(path, "rb");
+    static uint8_t d[1 << 17];
+    size_t n = f ? fread(d, 1, sizeof(d), f) : 0;
+    if (f) fclose(f);
+    check(rc == 0 && n > 64 && !memcmp(d, "\x7f" "ELF", 4) && d[4] == 2 && rd32(d + 16) == (4 | 62 << 16),
+          "core: ELF64 ET_CORE x86-64");
+    uint16_t phnum = (uint16_t)rd32(d + 56);
+    uint64_t note_off = 0, note_sz = 0;
+    int loads_ok = 1, nloads = 0;
+    for (int i = 0; i < phnum && 64 + 56 * (i + 1) <= (int)n; i++) {
+        const uint8_t *ph = d + 64 + 56 * i;
+        if (rd32(ph) == 4) { note_off = rd64(ph + 8); note_sz = rd64(ph + 32); }
+        if (rd32(ph) == 1) {
+            uint64_t off = rd64(ph + 8), va = rd64(ph + 16), len = rd64(ph + 32);
+            nloads++;
+            loads_ok = loads_ok && off % 0x1000 == 0 && va % 0x1000 == 0;
+            for (uint64_t b = 0; b < len && loads_ok; b += 97)
+                loads_ok = off + b < n && d[off + b] == (uint8_t)((va + b - FK_MEM_BASE) * 7);
+        }
+    }
+    check(nloads > 0 && loads_ok, "core: PT_LOADs page-aligned, holding the target's bytes");
+    // Walk the notes.
+    int first_prstatus = 1, prstatus_ok = 0, nprstatus = 0, siginfo_ok = 0, file_ok = 0, xstate = 0;
+    for (uint64_t at = note_off; at + 12 <= note_off + note_sz && at + 12 <= n; ) {
+        uint32_t namesz = rd32(d + at), descsz = rd32(d + at + 4), type = rd32(d + at + 8);
+        const uint8_t *desc = d + at + 12 + ((namesz + 3) & ~3u);
+        if (type == 1) {
+            nprstatus++;
+            if (first_prstatus)
+                prstatus_ok = descsz == 336 && rd32(desc + 32) == 102 && (desc[12] | desc[13] << 8) == 7
+                              && rd64(desc + 112 + 16 * 8) == rd64(fk.lwp[2].regs + 0x88)
+                              && rd64(desc + 112 + 19 * 8) == FK_MEM_BASE + 0x1400
+                              && rd64(desc + 112 + 15 * 8) == ~0ull;
+            first_prstatus = 0;
+        }
+        if (type == 0x53494749) siginfo_ok = rd32(desc) == 7 && rd64(desc + 16) == 0x1234;
+        if (type == 0x46494c45) file_ok = rd64(desc + 8) == 0x1000;
+        if (type == 0x202) xstate = descsz == 832;
+        at += 12 + ((namesz + 3) & ~3u) + ((descsz + 3) & ~3u);
+    }
+    check(prstatus_ok && nprstatus == 3, "core: a prstatus per thread, the crash thread first (SIGBUS as 7, rip, rsp)");
+    check(siginfo_ok && xstate, "core: siginfo of the crash, XSAVE state");
+    struct dbg_module *mods = NULL;
+    int nmod = dbg_modules(dbg_pid(), &mods);
+    free(mods);
+    // The fake kernel has no module list (dbg_modules reads kernel objects):
+    // no NT_FILE then.  With modules it is checked on the console.
+    check(nmod <= 0 && !file_ok, "core: no NT_FILE without modules");
+    remove(path);
+    dbg_detach();
+}
+
 // ---- thread events (PT_LWP_EVENTS) ----
 
 static int log_has(const char *what) { return strstr(fk.log, what) != NULL; }
@@ -922,6 +987,7 @@ int main(void) {
     t_dbregs_msrs_zero();
     t_fpu_write();
     t_minidump();
+    t_core();
     t_thread_events_not_stops();
     t_thread_event_during_step();
     t_thread_exit_bookkeeping();

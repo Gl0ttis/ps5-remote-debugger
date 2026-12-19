@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //
-// Dumps of the stopped target (dump.c): which memory a dump holds, and a
-// Windows minidump writer (Visual Studio's Save Dump As, `monitor dump`).
+// Dumps of the stopped target (dump.c): which memory a dump holds, a
+// Windows minidump writer (Visual Studio's Save Dump As, `monitor dump`) and
+// an ELF core writer (`monitor core`).
 // The caller holds dbg_lock; long reads release it now and then.
 #pragma once
 #include <stdint.h>
@@ -41,3 +42,13 @@ typedef void (*dbg_dump_progress)(void *ctx, uint64_t done, uint64_t total);
 int dbg_write_minidump(const char *path, int heap, uint64_t cap, int focus_lwp,
                        const struct dbg_dump_exc *exc, dbg_dump_progress progress, void *ctx,
                        char *err, size_t errlen);
+
+// Write an ELF core of the stopped target in the Linux x86-64 layout, which
+// stock GDBs open (`gdb -c`): every thread's registers (general, x87/SSE,
+// AVX), the crash's signal when exc is given, module address ranges (NT_FILE)
+// and the same memory as a minidump (heap, cap).  focus_lwp: the thread GDB
+// shows first.  0 = written; else -1 with a reason in err (on success err
+// holds a summary).
+int dbg_write_core(const char *path, int heap, uint64_t cap, int focus_lwp,
+                   const struct dbg_dump_exc *exc, dbg_dump_progress progress, void *ctx,
+                   char *err, size_t errlen);

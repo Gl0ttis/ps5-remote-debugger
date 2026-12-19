@@ -336,6 +336,62 @@ static void t_monitor_dump(void) {
     check(hex_has(out, "Not attached"), "monitor dump: refused when not attached");
 }
 
+// "monitor core" writes an ELF core; vFile reads it back ("remote get") and
+// deletes it ("remote delete"), and serves nothing outside the dumps folder.
+static void vfile_req(const char *op, const char *path, const char *rest, char *out, int max) {
+    char pkt[600];
+    int n = snprintf(pkt, sizeof(pkt), "vFile:%s:", op);
+    bin_to_hex((const uint8_t *)path, (int)strlen(path), pkt + n);
+    n += 2 * (int)strlen(path);
+    snprintf(pkt + n, sizeof(pkt) - (size_t)n, "%s", rest);
+    dispatch(pkt);
+    drain(out, max);
+}
+
+static void t_monitor_core(void) {
+    fresh_attached();
+    gdb_dump_dir = "/tmp/ps5rdbg_gdbdumps";
+    char cmd[128] = "qRcmd,", out[8192];
+    const char *c = "core test2";
+    bin_to_hex((const uint8_t *)c, (int)strlen(c), cmd + 6);
+    cmd[6 + 2 * strlen(c)] = 0;
+    dispatch(cmd);
+    drain(out, sizeof(out));
+    check(hex_has(strrchr(out, '$'), "Wrote /tmp/ps5rdbg_gdbdumps/test2.core")
+          && hex_has(strrchr(out, '$'), "remote get"), "monitor core: written, with how to fetch it");
+    // remote get: open, pread (binary, escaped), close.
+    vfile_req("open", "/tmp/ps5rdbg_gdbdumps/test2.core", ",0,1a4", out, sizeof(out));
+    check(!strncmp(out, "+$F0#", 5) || !strncmp(out, "$F0#", 4), "vFile open: a dump, read-only");
+    dispatch("vFile:pread:0,40,0");
+    static char big[1 << 17];
+    int n = drain(big, sizeof(big));
+    char *p = strstr(big, "$F");
+    uint8_t got[0x40];
+    int k = 0;
+    char *semi = p ? strchr(p, ';') : NULL;
+    for (char *q = semi ? semi + 1 : big + n; q < big + n && *q != '#' && k < 0x40; q++)
+        got[k++] = (uint8_t)(*q == '}' ? (*++q ^ 0x20) : *q);
+    check(p && !strncmp(p, "$F40;", 5) && k == 0x40 && !memcmp(got, "\x7f" "ELF", 4) && got[16] == 4 && got[18] == 62,
+          "vFile pread: the core's ELF header (ET_CORE, x86-64)");
+    dispatch("vFile:close:0");
+    drain(out, sizeof(out));
+    check(strstr(out, "$F0#") != NULL, "vFile close");
+    vfile_req("open", "/etc/passwd", ",0,0", out, sizeof(out));
+    int outside = strstr(out, "$F-1,2#") != NULL;
+    vfile_req("open", "/tmp/ps5rdbg_gdbdumps/../ps5rdbg_gdbdumps/test2.core", ",0,0", out, sizeof(out));
+    outside = outside && strstr(out, "$F-1,2#") != NULL;
+    vfile_req("open", "/tmp/ps5rdbg_gdbdumps/test2.core", ",1,1a4", out, sizeof(out));
+    check(outside && strstr(out, "$F-1,d#") != NULL, "vFile open: nothing outside the dumps folder, no writing");
+    vfile_req("unlink", "/tmp/ps5rdbg_gdbdumps/test2.core", "", out, sizeof(out));
+    FILE *f = fopen("/tmp/ps5rdbg_gdbdumps/test2.core", "rb");
+    check(strstr(out, "$F0#") && !f, "vFile unlink: remote delete removes the dump");
+    if (f) fclose(f);
+    dispatch("vFile:fstat:0");
+    drain(out, sizeof(out));
+    check(strstr(out, "$#00") != NULL, "vFile: other operations unsupported");
+    dbg_detach();
+}
+
 static void t_too_long(void) {
     fresh_attached();
     char buf[16];
@@ -420,7 +476,7 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
     {"failedattach", t_failed_attach}, {"teardown", t_teardown_failed_detach},
     {"unlocked", t_send_unlocked},
     {"mzero", t_m_zero}, {"toolong", t_too_long}, {"forget", t_disconnect_forgets},
-    {"quit", t_quit}, {"fpregs", t_fp_regs}, {"monitor", t_monitor_signals}, {"mdump", t_monitor_dump},
+    {"quit", t_quit}, {"fpregs", t_fp_regs}, {"monitor", t_monitor_signals}, {"mdump", t_monitor_dump}, {"mcore", t_monitor_core},
 };
 
 // No arguments: every test; else the named ones.

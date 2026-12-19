@@ -24,6 +24,9 @@
 #include "dump.h"
 #include <sys/stat.h>
 #include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 #include "gdbstub.h"
 
 static int gdb_handle_quit(int fd);
@@ -173,8 +176,8 @@ static int gdb_recv_byte(int fd, uint8_t *byte) {
 }
 
 // Frame "$payload#xx" and send it in one write (one TCP segment with NODELAY).
-static int gdb_send_packet(int fd, const char *payload) {
-    int len = (int)strlen(payload);
+// len bytes: binary payloads may hold NULs.
+static int gdb_send_packet_n(int fd, const char *payload, int len) {
     char *pkt = (char *)malloc((size_t)len + 4);
     if (!pkt) return -1;
 
@@ -191,6 +194,10 @@ static int gdb_send_packet(int fd, const char *payload) {
     int rc = gdb_send_raw(fd, pkt, len + 4);
     free(pkt);
     return rc;
+}
+
+static int gdb_send_packet(int fd, const char *payload) {
+    return gdb_send_packet_n(fd, payload, (int)strlen(payload));
 }
 
 static int gdb_send_ok(int fd) {
@@ -836,6 +843,7 @@ static int gdb_monitor_signals(int fd) {
 const char *gdb_dump_dir = "/data/ps5-remote-debugger/dumps";
 
 static void gdb_dump_progress(void *ctx, uint64_t done, uint64_t total) {
+    if (total < (1u << 20)) return;                // under a MiB: nothing to show
     int fd = *(int *)ctx;
     char line[96], pkt[200];
     int n = snprintf(line, sizeof(line), "  %llu of %llu MiB\n",
@@ -849,7 +857,8 @@ static void gdb_dump_progress(void *ctx, uint64_t done, uint64_t total) {
     gdb_out_defer = defer;
 }
 
-static int gdb_monitor_dump(int fd, const char *args) {
+// monitor dump / monitor core [heap] [name]: a minidump or an ELF core.
+static int gdb_monitor_dump(int fd, const char *args, int core) {
     if (!gdb_attached()) return gdb_monitor_reply(fd, "Not attached.\n");
     int heap = 0;
     char name[96] = "";
@@ -874,7 +883,8 @@ static int gdb_monitor_dump(int fd, const char *args) {
         for (char *c = proc; *c; c++) if (*c == ' ' || *c == '/') *c = '_';
         snprintf(name, sizeof(name), "%s-%d-%ld%s", proc, dbg_pid(), (long)time(NULL), heap ? "-heap" : "");
     }
-    if (!strstr(name, ".dmp")) strncat(name, ".dmp", sizeof(name) - strlen(name) - 1);
+    const char *ext = core ? ".core" : ".dmp";
+    if (!strstr(name, ext)) strncat(name, ext, sizeof(name) - strlen(name) - 1);
     char path[256], msg[256];
     mkdir(gdb_dump_dir, 0777);
     snprintf(path, sizeof(path), "%s/%s", gdb_dump_dir, name);
@@ -903,12 +913,136 @@ static int gdb_monitor_dump(int fd, const char *args) {
         gdb_send_packet(fd, pkt);
         gdb_out_defer = defer;
     }
-    int rc = dbg_write_minidump(path, heap, DBG_DUMP_DEFAULT_CAP, gdb_target_lwp(), exc,
-                                gdb_dump_progress, &fd, msg, sizeof(msg));
-    char out[700];
+    int lwp = exc ? exc->lwp : gdb_target_lwp();
+    int rc = core ? dbg_write_core(path, heap, DBG_DUMP_DEFAULT_CAP, lwp, exc, gdb_dump_progress, &fd,
+                                   msg, sizeof(msg))
+                  : dbg_write_minidump(path, heap, DBG_DUMP_DEFAULT_CAP, lwp, exc, gdb_dump_progress, &fd,
+                                       msg, sizeof(msg));
+    char out[1400];
     if (rc != 0) snprintf(out, sizeof(out), "Dump failed: %s\n", msg);
-    else snprintf(out, sizeof(out), "Wrote %s: %s.\nFetch it by FTP; it opens in Visual Studio or WinDbg.\n", path, msg);
+    else snprintf(out, sizeof(out), "Wrote %s: %s.\nCopy it here with: remote get %s %s\n%s", path, msg,
+                  path, name, core ? "then open it with: gdb -c <file>\n"
+                                   : "It opens in Visual Studio or WinDbg.\n");
     return gdb_monitor_reply(fd, out);
+}
+
+
+// ---- vFile: GDB's host I/O ("remote get" / "remote delete"), dumps folder only ----
+//
+// Files are opened read-only, and only plain names directly in gdb_dump_dir;
+// anything else is ENOENT (GDB also asks for the libraries' files, which the
+// PS5 does not offer).  Errors carry GDB's File-I/O errno values.
+
+#define GDB_VFILE_MAX 4
+static int gdb_vfile_fds[GDB_VFILE_MAX];          // host fd + 1; 0 = free
+
+static void gdb_vfile_close_all(void) {
+    for (int i = 0; i < GDB_VFILE_MAX; i++)
+        if (gdb_vfile_fds[i]) { close(gdb_vfile_fds[i] - 1); gdb_vfile_fds[i] = 0; }
+}
+
+static int gdb_vfile_errno(int e) {
+    switch (e) {
+    case ENOENT: return 2;
+    case EBADF: return 9;
+    case EACCES: return 13;
+    case EINVAL: return 22;
+    case EMFILE: return 24;
+    case ENOSPC: return 28;
+    case ENAMETOOLONG: return 91;
+    default: return 9999;                          // EUNKNOWN
+    }
+}
+
+static int gdb_vfile_fail(int fd, int gdb_errno) {
+    char r[32];
+    snprintf(r, sizeof(r), "F-1,%x", gdb_errno);
+    return gdb_send_packet(fd, r);
+}
+
+// A hex-encoded path, if it names a file directly in gdb_dump_dir.
+static int gdb_vfile_path(const char *hex, size_t hexlen, char *path, size_t pathlen) {
+    char raw[256];
+    if (hexlen / 2 >= sizeof(raw) || hexlen % 2) return -1;
+    char tmp[512];
+    memcpy(tmp, hex, hexlen);
+    tmp[hexlen] = '\0';
+    int n = hex_to_bin(tmp, (uint8_t *)raw, (int)sizeof(raw) - 1);
+    if (n <= 0) return -1;
+    raw[n] = '\0';
+    size_t dl = strlen(gdb_dump_dir);
+    if (strncmp(raw, gdb_dump_dir, dl) != 0 || raw[dl] != '/') return -1;
+    const char *name = raw + dl + 1;
+    if (!*name || name[0] == '.' || strchr(name, '/') || strlen(raw) != (size_t)n) return -1;
+    snprintf(path, pathlen, "%s", raw);
+    return 0;
+}
+
+static int gdb_handle_vFile(int fd, const char *p) {
+    if (strncmp(p, "setfs:", 6) == 0) return gdb_send_packet(fd, "F0");
+    if (strncmp(p, "open:", 5) == 0) {
+        // open:<path hex>,<flags>,<mode>
+        const char *comma = strchr(p + 5, ',');
+        if (!comma) return gdb_send_error(fd, 1);
+        char path[300];
+        if (gdb_vfile_path(p + 5, (size_t)(comma - (p + 5)), path, sizeof(path)) != 0)
+            return gdb_vfile_fail(fd, 2);
+        if (hex_to_u64(comma + 1) != 0) return gdb_vfile_fail(fd, 13);   // read-only
+        int slot = -1;
+        for (int i = 0; i < GDB_VFILE_MAX && slot < 0; i++) if (!gdb_vfile_fds[i]) slot = i;
+        if (slot < 0) return gdb_vfile_fail(fd, 24);
+        int h = open(path, O_RDONLY);
+        if (h < 0) return gdb_vfile_fail(fd, gdb_vfile_errno(errno));
+        gdb_vfile_fds[slot] = h + 1;
+        char r[16];
+        snprintf(r, sizeof(r), "F%x", slot);
+        return gdb_send_packet(fd, r);
+    }
+    if (strncmp(p, "pread:", 6) == 0) {
+        // pread:<fd>,<count>,<offset>  ->  F<n>;<binary, escaped>
+        const char *c1 = strchr(p + 6, ','), *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
+        if (!c2) return gdb_send_error(fd, 1);
+        uint64_t slot = hex_to_u64(p + 6), count = hex_to_u64(c1 + 1), offset = hex_to_u64(c2 + 1);
+        if (slot >= GDB_VFILE_MAX || !gdb_vfile_fds[slot]) return gdb_vfile_fail(fd, 9);
+        if (count > GDB_BUF_SIZE / 2 - 64) count = GDB_BUF_SIZE / 2 - 64;
+        uint8_t *data = (uint8_t *)malloc((size_t)count + 1);
+        char *out = (char *)malloc((size_t)count * 2 + 32);
+        if (!data || !out) { free(data); free(out); return gdb_vfile_fail(fd, 9999); }
+        int h = gdb_vfile_fds[slot] - 1;
+        ssize_t n = lseek(h, (off_t)offset, SEEK_SET) < 0 ? -1 : read(h, data, (size_t)count);
+        int rc;
+        if (n < 0) {
+            rc = gdb_vfile_fail(fd, gdb_vfile_errno(errno));
+        } else {
+            int pos = snprintf(out, 32, "F%zx;", (size_t)n);
+            for (ssize_t i = 0; i < n; i++) {
+                char c = (char)data[i];
+                if (c == '$' || c == '#' || c == '}' || c == '*') {
+                    out[pos++] = '}';
+                    c ^= 0x20;
+                }
+                out[pos++] = c;
+            }
+            rc = gdb_send_packet_n(fd, out, pos);
+        }
+        free(data);
+        free(out);
+        return rc;
+    }
+    if (strncmp(p, "close:", 6) == 0) {
+        uint64_t slot = hex_to_u64(p + 6);
+        if (slot >= GDB_VFILE_MAX || !gdb_vfile_fds[slot]) return gdb_vfile_fail(fd, 9);
+        close(gdb_vfile_fds[slot] - 1);
+        gdb_vfile_fds[slot] = 0;
+        return gdb_send_packet(fd, "F0");
+    }
+    if (strncmp(p, "unlink:", 7) == 0) {
+        char path[300];
+        if (gdb_vfile_path(p + 7, strlen(p + 7), path, sizeof(path)) != 0) return gdb_vfile_fail(fd, 2);
+        if (unlink(path) != 0) return gdb_vfile_fail(fd, gdb_vfile_errno(errno));
+        return gdb_send_packet(fd, "F0");
+    }
+    return gdb_send_empty(fd);                     // fstat, pwrite, readlink, ...: not supported
 }
 
 static int gdb_handle_qRcmd(int fd, const char *hexcmd) {
@@ -917,12 +1051,16 @@ static int gdb_handle_qRcmd(int fd, const char *hexcmd) {
     if (n < 0) return gdb_send_error(fd, 1);
     cmd[n] = '\0';
     if (strcmp(cmd, "signals") == 0) return gdb_monitor_signals(fd);
-    if (strcmp(cmd, "dump") == 0 || strncmp(cmd, "dump ", 5) == 0) return gdb_monitor_dump(fd, cmd + 4);
+    if (strcmp(cmd, "dump") == 0 || strncmp(cmd, "dump ", 5) == 0) return gdb_monitor_dump(fd, cmd + 4, 0);
+    if (strcmp(cmd, "core") == 0 || strncmp(cmd, "core ", 5) == 0) return gdb_monitor_dump(fd, cmd + 4, 1);
     if (strcmp(cmd, "help") == 0)
         return gdb_monitor_reply(fd, "monitor signals              how each crash signal of the current thread"
                                      " would be handled (the program's handler, or a crash)\n"
                                      "monitor dump [heap] [name]   write a Windows minidump of the stopped process"
-                                     " on the PS5 (" "/data/ps5-remote-debugger/dumps), with its memory if heap\n");
+                                     " on the PS5 (" "/data/ps5-remote-debugger/dumps), with its memory if heap\n"
+                                     "monitor core [heap] [name]   the same as an ELF core for gdb -c\n"
+                                     "remote get <path> <file>     copy a dump from the PS5 (dumps folder only)\n"
+                                     "remote delete <path>         delete one\n");
     return gdb_monitor_reply(fd, "Unknown monitor command; try \"monitor help\".\n");
 }
 
@@ -1412,6 +1550,8 @@ static int gdb_dispatch(int fd, char *pkt, int len) {
                 return gdb_handle_vCont(fd, pkt + 5);
             if (strncmp(pkt, "vMustReplyEmpty", 15) == 0)
                 return gdb_send_empty(fd);
+            if (strncmp(pkt, "vFile:", 6) == 0)
+                return gdb_handle_vFile(fd, pkt + 6);
             return gdb_send_empty(fd);
 
         default:
@@ -1585,6 +1725,7 @@ void *gdbstub_server_thread(void *arg) {
             // Either way the connection ends and its session is detached.
             net_set_debug_conn_options(fd, 10);
             gdb_handle_connection(fd);
+            gdb_vfile_close_all();
             sceNetSocketClose(fd);
         }
         sceNetSocketClose(srv);
