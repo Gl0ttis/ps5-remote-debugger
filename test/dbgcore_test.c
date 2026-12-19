@@ -421,15 +421,18 @@ static void t_minidump(void) {
     at = md_stream(d, n, 6, &sz);
     check(at && rd32(d + at) == 101 && rd32(d + at + 8) == 0xC0000005 && rd64(d + at + 24) == FK_MEM_BASE + 0x110,
           "minidump: the crash as an access violation");
-    at = md_stream(d, n, 9, &sz);
-    int mem_ok = at && rd64(d + at) >= 1;
+    // A minidump lists memory in a MemoryList (readers refuse a Memory64List
+    // without WithFullMemory).
+    check(md_stream(d, n, 9, &sz) == 0, "minidump: no Memory64List");
+    at = md_stream(d, n, 5, &sz);
+    int mem_ok = at && rd32(d + at) >= 1;
     if (mem_ok) {                                       // each range's bytes are the fake memory's
-        uint64_t nr = rd64(d + at), data = rd64(d + at + 8);
-        for (uint64_t k = 0; k < nr && mem_ok; k++) {
-            uint64_t s = rd64(d + at + 16 + 16 * k), len = rd64(d + at + 24 + 16 * k);
+        uint32_t nr = rd32(d + at);
+        for (uint32_t k = 0; k < nr && mem_ok; k++) {
+            uint64_t s = rd64(d + at + 4 + 16 * k);
+            uint32_t len = rd32(d + at + 12 + 16 * k), data = rd32(d + at + 16 + 16 * k);
             for (uint64_t b = 0; b < len && mem_ok; b += 97)
                 mem_ok = data + b < n && d[data + b] == (uint8_t)((s + b - FK_MEM_BASE) * 7);
-            data += len;
         }
     }
     check(mem_ok, "minidump: memory ranges hold the target's bytes");
@@ -442,7 +445,7 @@ static void t_minidump(void) {
     n = f ? fread(d, 1, sizeof(d), f) : 0;
     if (f) fclose(f);
     at = md_stream(d, n, 9, &sz);
-    check(rc == 0 && at && rd64(d + at) == 1 && rd64(d + at + 16) == FK_MEM_BASE && rd64(d + at + 24) == FK_MEM_SIZE
+    check(rc == 0 && md_stream(d, n, 5, &sz) == 0 && at && rd64(d + at) == 1 && rd64(d + at + 16) == FK_MEM_BASE && rd64(d + at + 24) == FK_MEM_SIZE
           && md_stream(d, n, 6, &sz) == 0, "minidump with heap: the whole mapping, no exception stream");
     // A cap smaller than the mapping keeps only the stacks and code.
     struct dbg_dump_range *r = NULL;

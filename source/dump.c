@@ -226,7 +226,7 @@ static uint32_t exc_code(const struct dbg_dump_exc *x, uint64_t params[2], uint3
     }
 }
 
-enum { ST_THREADS = 3, ST_MODULES = 4, ST_EXCEPTION = 6, ST_SYSINFO = 7, ST_MEMORY64 = 9,
+enum { ST_THREADS = 3, ST_MODULES = 4, ST_EXCEPTION = 6, ST_SYSINFO = 7, ST_MEMORY = 5, ST_MEMORY64 = 9,
        ST_MISC = 15, ST_MEMINFO = 16, ST_THREADNAMES = 24 };
 #define CONTEXT_SIZE 0x4D0
 
@@ -324,7 +324,10 @@ int dbg_write_minidump(const char *path, int heap, uint64_t cap, int focus_lwp,
     int nstreams = 7 + (exc ? 1 : 0);
     size_t sz_threads = 4 + 48 * (size_t)nt, sz_names = 4 + 12 * (size_t)nt, sz_mods = 4 + 108 * (size_t)nmod;
     size_t sz_meminfo = 16 + 48 * (size_t)nmap, sz_exc = exc ? 168 : 0, sz_sys = 56, sz_misc = 24;
-    size_t sz_mem = 16 + 16 * (size_t)nr;
+    // A heap dump lists its memory in a Memory64List (64-bit offsets, one
+    // block); readers accept that only with WithFullMemory, so a minidump
+    // uses the 32-bit MemoryList (it is small).
+    size_t sz_mem = heap ? 16 + 16 * (size_t)nr : 4 + 16 * (size_t)nr;
     size_t at = 32 + 12 * (size_t)nstreams;
     size_t rva_threads = at;            at += sz_threads;
     size_t rva_names = at;              at += sz_names;
@@ -440,12 +443,24 @@ int dbg_write_minidump(const char *path, int heap, uint64_t cap, int focus_lwp,
     put32(&s_misc, 1);                                         // MINIDUMP_MISC1_PROCESS_ID
     put32(&s_misc, (uint32_t)pid);
     put(&s_misc, NULL, 12);
-    // Memory64List.
-    put64(&s_mem, (uint64_t)nr);
-    put64(&s_mem, rva_data);
-    for (int i = 0; i < nr; i++) {
-        put64(&s_mem, ranges[i].start);
-        put64(&s_mem, ranges[i].end - ranges[i].start);
+    // Memory64List, or MemoryList for a minidump.
+    if (heap) {
+        put64(&s_mem, (uint64_t)nr);
+        put64(&s_mem, rva_data);
+        for (int i = 0; i < nr; i++) {
+            put64(&s_mem, ranges[i].start);
+            put64(&s_mem, ranges[i].end - ranges[i].start);
+        }
+    } else {
+        if (rva_data + total > 0xFFFFFFFFull) FAIL("a minidump this large needs the heap option");
+        put32(&s_mem, (uint32_t)nr);
+        uint64_t off = rva_data;
+        for (int i = 0; i < nr; i++) {
+            put64(&s_mem, ranges[i].start);
+            put32(&s_mem, (uint32_t)(ranges[i].end - ranges[i].start));
+            put32(&s_mem, (uint32_t)off);
+            off += ranges[i].end - ranges[i].start;
+        }
     }
     // Header and directory.
     put32(&hdr, 0x504D444D);                                   // "MDMP"
@@ -454,12 +469,14 @@ int dbg_write_minidump(const char *path, int heap, uint64_t cap, int focus_lwp,
     put32(&hdr, 32);
     put32(&hdr, 0);
     put32(&hdr, (uint32_t)time(NULL));
-    put64(&hdr, heap ? 0x40A : 0x2);                           // WithFullMemoryInfo|PrivateRW|DataSegs / WithFullMemory
+    // MiniDumpWithFullMemoryInfo (the region list), and WithFullMemory for a
+    // heap dump (readers then take its memory as the process's).
+    put64(&hdr, heap ? 0x802 : 0x800);
     struct { uint32_t type; size_t size, rva; } dir[] = {
         {ST_THREADS, sz_threads, rva_threads}, {ST_THREADNAMES, sz_names, rva_names},
         {ST_MODULES, sz_mods, rva_mods}, {ST_MEMINFO, sz_meminfo, rva_meminfo},
         {ST_EXCEPTION, sz_exc, rva_exc}, {ST_SYSINFO, sz_sys, rva_sys},
-        {ST_MISC, sz_misc, rva_misc}, {ST_MEMORY64, sz_mem, rva_mem},
+        {ST_MISC, sz_misc, rva_misc}, {heap ? ST_MEMORY64 : ST_MEMORY, sz_mem, rva_mem},
     };
     for (size_t i = 0; i < sizeof(dir) / sizeof(dir[0]); i++) {
         if (dir[i].type == ST_EXCEPTION && !exc) continue;
