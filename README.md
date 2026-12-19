@@ -52,8 +52,10 @@ versions are untested.
   program does not handle stop the debugger: the PS5 delivers a signal the
   program catches straight to its handler, even while debugged.
 - **Function names:** every function in the modules' unwind tables gets a
-  name, `sub_<offset>` or, with a NID database on the console, the exported
-  function's name, e.g. `libkernel.sprx!sceKernelUsleep+0x4b`.
+  name: the exported function's (by name with a NID database on the console,
+  e.g. `libkernel.sprx!sceKernelUsleep+0x4b`, else by NID),
+  `syscall:<name>` for a system call wrapper, or `sub_<offset>`. VS and GDB
+  show the same names.
 
 The full list for Visual Studio, with what is not supported yet, is in
 [source/vsremote/README.md](source/vsremote/README.md).
@@ -169,7 +171,7 @@ Copy a `nids.csv` (a header line and at least `nid` and `name` columns) to
 `/data/ps5-remote-debugger/nids.csv` on the console, and call stacks (VS and
 GDB) and GDB's symbols show names. Without it, exports show their raw NID.
 Functions that are not exported are named `sub_<offset from the module's
-base>`. No NID database is shipped.
+base>`, system call wrappers `syscall:<name>`. No NID database is shipped.
 
 ### Loading a new version
 
