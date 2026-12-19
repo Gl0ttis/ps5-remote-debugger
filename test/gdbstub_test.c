@@ -233,6 +233,44 @@ static void t_m_zero(void) {
     dbg_detach();
 }
 
+// P writes one register: FP/vector registers land in the XSAVE state (and p
+// reads them back), segment registers and fs_base are refused.
+static void t_fp_regs(void) {
+    fresh_attached();
+    struct fk_lwp *l = fk_find(gdb_cur_thread);
+    memset(l->xsave, 0, sizeof(l->xsave));
+    *(uint32_t *)(l->xsave + 0x1C) = 0xFFBF;                  // mxcsr_mask
+    char out[256];
+    dispatch("P29=11111111111111111111111111111111");          // xmm1
+    drain(out, sizeof(out));
+    check(!strcmp(out, "$OK#9a") && l->xsave[0xA0 + 16] == 0x11 && l->xsave[0xA0 + 31] == 0x11,
+          "P xmm1: written to the XSAVE state");
+    dispatch("P38=c01f0000");                                  // mxcsr with DAZ (reserved here)
+    drain(out, sizeof(out));
+    check(!strcmp(out, "$OK#9a") && *(uint32_t *)(l->xsave + 0x18) == 0x1F80, "P mxcsr: written, reserved bit dropped");
+    dispatch("P3c=22222222222222222222222222222222");          // ymm1h
+    drain(out, sizeof(out));
+    check(!strcmp(out, "$OK#9a") && l->xsave[0x240 + 16] == 0x22, "P ymm1h: written");
+    dispatch("P18=0000000000000080ff3f");                      // st0 = 1.0
+    drain(out, sizeof(out));
+    dispatch("P22=fcff0000");                                  // ftag: register 0 valid
+    drain(out, sizeof(out));
+    check(l->xsave[0x20 + 9] == 0x3f && l->xsave[0x04] == 0x01, "P st0 and ftag: value and abridged tag");
+    dispatch("p29");
+    drain(out, sizeof(out));
+    check(!strncmp(out, "$11111111111111111111111111111111#", 34), "p xmm1 reads the written value");
+    dispatch("P39=0000000000000000");                          // fs_base
+    drain(out, sizeof(out));
+    check(out[1] == 'E', "P fs_base: refused");
+    dispatch("P12=33000000");                                  // cs
+    drain(out, sizeof(out));
+    check(out[1] == 'E', "P cs: refused");
+    dispatch("P0=efbeadde00000000");                           // rax still works
+    drain(out, sizeof(out));
+    check(!strcmp(out, "$OK#9a"), "P rax: written");
+    dbg_detach();
+}
+
 static void t_too_long(void) {
     fresh_attached();
     char buf[16];
@@ -317,7 +355,7 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
     {"failedattach", t_failed_attach}, {"teardown", t_teardown_failed_detach},
     {"unlocked", t_send_unlocked},
     {"mzero", t_m_zero}, {"toolong", t_too_long}, {"forget", t_disconnect_forgets},
-    {"quit", t_quit},
+    {"quit", t_quit}, {"fpregs", t_fp_regs},
 };
 
 // No arguments: every test; else the named ones.
