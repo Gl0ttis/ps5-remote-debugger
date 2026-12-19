@@ -104,7 +104,7 @@ client that can reach these ports. Only run it on a network you trust.
   - exported functions by name (with `nids.csv`) or raw NID;
   - other functions as `sub_<offset>+0x..`, from the unwind tables' function
     starts;
-  - system-call wrappers as `syscall:<name>`, e.g. `syscall:_umtx_op`.
+  - system-call wrappers as `syscall.<name>`, e.g. `syscall._umtx_op`.
 - **Registers:** general purpose, segments, RFLAGS, x87 (ST0-7, control,
   status, tag), MMX, SSE (XMM0-15, MXCSR) and AVX (YMM0-15), plus fs/gs base.
   Caller frames get their unwound RIP, RSP, RBP, RBX and R12-R15.

@@ -54,7 +54,7 @@ versions are untested.
 - **Function names:** every function in the modules' unwind tables gets a
   name: the exported function's (by name with a NID database on the console,
   e.g. `libkernel.sprx!sceKernelUsleep+0x4b`, else by NID),
-  `syscall:<name>` for a system call wrapper, or `sub_<offset>`. VS and GDB
+  `syscall.<name>` for a system call wrapper, or `sub_<offset>`. VS and GDB
   show the same names.
 
 The full list for Visual Studio, with what is not supported yet, is in
@@ -102,15 +102,13 @@ $ gdb
 - **Backtraces and names:** GDB reads each module from the stub as an ELF
   built from the process's memory, with the module's unwind tables and a
   symbol table, so `bt` unwinds through PS5 code and shows names, and
-  `break sceKernelUsleep` works. A `syscall:` name needs the address form
-  in `break`: `break *'syscall:_umtx_op'` (GDB reads the colon as a file
-  name). Attaching to a game takes a few seconds more for this (2.5 to 5 s
-  for Astro's Playroom and its 67 modules), and GDB prints a "Reading ...
-  from remote target" line per module. A module with more than 250,000
-  functions gets names only for its exports, so building its symbols cannot
-  keep GDB waiting; unwinding through it still works. The process's
-  first module (`eboot.bin` for a game) is GDB's executable; the others are
-  its shared libraries.
+  `break sceKernelUsleep` or `break syscall._umtx_op` works. Attaching to
+  a game takes a few seconds more for this (2.5 to 5 s for Astro's Playroom
+  and its 67 modules), and GDB prints a "Reading ... from remote target"
+  line per module. A module with more than 250,000 functions gets names only
+  for its exports, so building its symbols cannot keep GDB waiting;
+  unwinding through it still works. The process's first module (`eboot.bin`
+  for a game) is GDB's executable; the others are its shared libraries.
 - `monitor core [heap] [name]` writes an ELF core of the stopped process on
   the PS5, `monitor dump [heap] [name]` a Windows minidump; `remote get`
   copies either to the PC (see [Dumps](#dumps)).
@@ -175,7 +173,7 @@ Copy a `nids.csv` (a header line and at least `nid` and `name` columns) to
 `/data/ps5-remote-debugger/nids.csv` on the console, and call stacks (VS and
 GDB) and GDB's symbols show names. Without it, exports show their raw NID.
 Functions that are not exported are named `sub_<offset from the module's
-base>`, system call wrappers `syscall:<name>`. No NID database is shipped.
+base>`, system call wrappers `syscall.<name>`. No NID database is shipped.
 
 ### Loading a new version
 

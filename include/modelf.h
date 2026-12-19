@@ -8,7 +8,7 @@
 //   .eh_frame_hdr,  the module's unwind tables, read from the target when
 //   .eh_frame       GDB reads them
 //   .symtab         a function per unwind-table entry, named after the
-//                   export at its start, else "syscall:<name>" for a system
+//                   export at its start, else "syscall.<name>" for a system
 //                   call wrapper, else "sub_<offset>"; and the exported
 //                   functions the table lacks (names as the VS server gives
 //                   them)

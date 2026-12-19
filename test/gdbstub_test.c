@@ -444,7 +444,7 @@ static void me_setup(void) {
 static int me_small_name(void *ctx, uint64_t addr, char *out, size_t max) {
     (void)ctx;
     if (addr != MB + 0x1000) return 0;
-    snprintf(out, max, "syscall:_umtx_op");
+    snprintf(out, max, "syscall._umtx_op");
     return 1;
 }
 
@@ -551,7 +551,7 @@ static void t_modelf(void) {
     src.small_name = me_small_name;
     rc = modelf_build(&src, &f, err, sizeof(err));
     b = rc == 0 ? me_file(&f) : NULL;
-    check(b && me_symbol(b, "syscall:_umtx_op", &v, &sz) && v == 0x1000 && !me_symbol(b, "sub_1000", &v, &sz)
+    check(b && me_symbol(b, "syscall._umtx_op", &v, &sz) && v == 0x1000 && !me_symbol(b, "sub_1000", &v, &sz)
           && me_symbol(b, "my_export", &v, &sz), "module image: a small function named by its wrapper name");
     free(b);
     modelf_free(&f);

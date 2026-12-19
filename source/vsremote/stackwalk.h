@@ -9,7 +9,7 @@
 // Names, for the code at an address:
 //   "<export>+0x.."      an exported function; NIDs are mapped to names
 //                        through a nids.csv when one is loaded
-//   "syscall:<name>+0x.." a system call wrapper (mov eax, N; mov r10, rcx;
+//   "syscall.<name>+0x.." a system call wrapper (mov eax, N; mov r10, rcx;
 //                        syscall), named from libkernel's exported wrappers
 //                        or FreeBSD's table
 //   "sub_<offset>+0x.."  any other function, from the unwind tables
@@ -73,7 +73,7 @@ int  sw_names_load(sw_ctx *c, const char *csv_path);
 int  sw_describe(sw_ctx *c, uint64_t ip, char *out, size_t max);
 
 // If a system call wrapper starts at addr (mov eax, N; mov r10, rcx;
-// syscall), its name as sw_describe gives it ("syscall:<name>") into out (1),
+// syscall), its name as sw_describe gives it ("syscall.<name>") into out (1),
 // else 0.
 int  sw_syscall_wrapper(sw_ctx *c, uint64_t addr, char *out, size_t max);
 

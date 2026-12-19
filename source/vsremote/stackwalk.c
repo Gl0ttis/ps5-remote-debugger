@@ -512,8 +512,8 @@ int sw_syscall_wrapper(sw_ctx *c, uint64_t addr, char *out, size_t max) {
     uint32_t num;
     if (!syscall_number(c, addr, &num)) return 0;
     const char *sn = syscall_name(c, num);
-    if (sn) snprintf(out, max, "syscall:%s", sn);
-    else    snprintf(out, max, "syscall:%u", num);
+    if (sn) snprintf(out, max, "syscall.%s", sn);
+    else    snprintf(out, max, "syscall.%u", num);
     return 1;
 }
 
@@ -547,8 +547,8 @@ int sw_describe(sw_ctx *c, uint64_t ip, char *out, size_t max) {
         snprintf(name, sizeof(name), "%s", nid_display(c->names, nid));
     } else if (syscall_wrapper(c, ip, have_start, start, &num, &base)) {
         const char *sn = syscall_name(c, num);
-        if (sn) snprintf(name, sizeof(name), "syscall:%s", sn);
-        else    snprintf(name, sizeof(name), "syscall:%u", num);
+        if (sn) snprintf(name, sizeof(name), "syscall.%s", sn);
+        else    snprintf(name, sizeof(name), "syscall.%u", num);
     } else if (have_start) {
         snprintf(name, sizeof(name), "sub_%llx", (unsigned long long)(start - m->base));
         base = start;
