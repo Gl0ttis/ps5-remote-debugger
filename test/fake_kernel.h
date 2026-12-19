@@ -53,6 +53,9 @@ struct fk_state {
     int running;                // not stopped (a stop must be collected by wait4)
     int alive;
     int last_lwp;               // thread of the last reported stop
+    struct fk_event last_ev;    // the last reported stop or thread event, and
+    int last_ev_pending;        // whether a resume has not cleared it yet
+    int n_rereported;           // events reported again (a resume named another thread)
     int nlwp;
     struct fk_lwp lwp[FK_MAX_LWP];
     struct fk_event ev[FK_MAX_EV];
