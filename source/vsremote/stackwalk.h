@@ -72,6 +72,11 @@ int  sw_names_load(sw_ctx *c, const char *csv_path);
 // A name for the code at ip into out (1), or 0 if none.
 int  sw_describe(sw_ctx *c, uint64_t ip, char *out, size_t max);
 
+// If a system call wrapper starts at addr (mov eax, N; mov r10, rcx;
+// syscall), its name as sw_describe gives it ("syscall:<name>") into out (1),
+// else 0.
+int  sw_syscall_wrapper(sw_ctx *c, uint64_t addr, char *out, size_t max);
+
 // Module m's exports, one per offset (the first exported there), with their
 // display names (NIDs mapped through the database when it is loaded):
 // fn(ctx, offset from the base, size (0: unknown), name).  Returns the count,

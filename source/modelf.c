@@ -9,6 +9,7 @@
 #include "vsremote/dwarf_unwind.h"
 
 #define MAX_EH_FRAME (64u << 20)     // sanity bound on a module's .eh_frame
+#define SMALL_FUNC   0x40            // the size up to which small_name is asked (wrappers are ~0x20)
 
 typedef struct { uint8_t *p; size_t n, cap; int oom; } mbuf;
 
@@ -239,6 +240,10 @@ int modelf_build(const struct modelf_src *src, struct modelf *out, char *err, si
         const sym *e = find_sym(&exps, funcs.v[i].off);
         char tmp[32];
         const char *name = e && e->name && *e->name ? e->name : NULL;
+        char wrapper[96];
+        if (!name && funcs.v[i].size <= SMALL_FUNC && src->small_name
+            && src->small_name(src->exports_ctx, base + funcs.v[i].off, wrapper, sizeof(wrapper)))
+            name = wrapper;
         if (!name) {
             snprintf(tmp, sizeof(tmp), "sub_%llx", (unsigned long long)funcs.v[i].off);
             name = tmp;

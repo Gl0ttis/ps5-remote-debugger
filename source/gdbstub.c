@@ -1054,6 +1054,33 @@ static int gdb_module_exports(void *ctx, modelf_sym_fn fn, void *fn_ctx) {
     return sw_module_exports(&gdb_sw, c->m, fn, fn_ctx);
 }
 
+// While an image is built, small reads (the wrapper checks, one per small
+// function, in address order) come from 64 KiB windows of the code instead
+// of one target read each: the executable of a game has tens of thousands of
+// small functions, and GDB gives up on a vFile:open reply after 2 s.
+#define GDB_CODE_WINDOW 0x10000
+static uint8_t *gdb_code_win;
+static uint64_t gdb_code_win_addr, gdb_code_win_len;
+
+static int gdb_read_windowed(void *ctx, uint64_t addr, void *buf, size_t n) {
+    if (n <= 64 && gdb_code_win) {
+        if (!(addr >= gdb_code_win_addr && addr + n <= gdb_code_win_addr + gdb_code_win_len)) {
+            gdb_code_win_addr = addr & ~0xFFFull;
+            gdb_code_win_len = dbg_read_mem(gdb_code_win_addr, gdb_code_win, GDB_CODE_WINDOW);
+        }
+        if (addr >= gdb_code_win_addr && addr + n <= gdb_code_win_addr + gdb_code_win_len) {
+            memcpy(buf, gdb_code_win + (addr - gdb_code_win_addr), n);
+            return 0;
+        }
+    }
+    return gdb_read_target(ctx, addr, buf, n);
+}
+
+static int gdb_small_name(void *ctx, uint64_t addr, char *out, size_t max) {
+    (void)ctx;
+    return sw_syscall_wrapper(&gdb_sw, addr, out, max);
+}
+
 // An image's stat time: the same for the same process and load address,
 // else different.  GDB reuses a cached file of the same name, size and time,
 // and on a new attach rereads the executable only if its time changed (a
@@ -1084,13 +1111,25 @@ static struct modelf *gdb_module_image(const char *path, int *e, uint32_t *mtime
         }
         free(raw);
         struct gdb_exports_ctx ec = {&gdb_swmods[i]};
+        // System call wrappers are libkernel's (libkernel.sprx,
+        // libkernel_sys.sprx...): only there are small functions checked,
+        // which reads their code.
+        int kernel_lib = !strncmp(gdb_swmods[i].name, "libkernel", 9);
         struct modelf_src src = {m->base, m->size, m->eh_frame_hdr, lo, hi, i == 0,
-                                 gdb_read_target, NULL, gdb_module_exports, &ec};
+                                 gdb_read_target, NULL, gdb_module_exports, &ec,
+                                 kernel_lib ? gdb_small_name : NULL};
         struct modelf *img = (struct modelf *)calloc(1, sizeof(*img));
         char why[96];
         *e = 9999;
         if (!img) return NULL;
-        if (modelf_build(&src, img, why, sizeof(why)) != 0) { free(img); return NULL; }
+        gdb_code_win = (uint8_t *)malloc(GDB_CODE_WINDOW);
+        gdb_code_win_len = 0;
+        gdb_sw.read = gdb_read_windowed;
+        int rc = modelf_build(&src, img, why, sizeof(why));
+        gdb_sw.read = gdb_read_target;
+        free(gdb_code_win);
+        gdb_code_win = NULL;
+        if (rc != 0) { free(img); return NULL; }
         *mtime = gdb_image_mtime(m->base);
         return img;
     }
@@ -1245,8 +1284,12 @@ static int gdb_handle_vFile(int fd, const char *p) {
         if (v->img) {
             // The time of what is at that path now, as for a file replaced
             // on disk: GDB checks a file it keeps open this way.
+            // The list of this attach serves (a module keeps its address);
+            // another process's needs a fresh one.
             uint32_t now = v->mtime;
-            int n = gdb_attached() && v->path ? gdb_sw_refresh() : 0;
+            int n = 0;
+            if (gdb_attached() && v->path)
+                n = gdb_sw_ready && gdb_sw_pid == dbg_pid() ? gdb_sw.nmods : gdb_sw_refresh();
             for (int i = 0; i < n; i++)
                 if (!strcmp(gdb_dmods[i].path, v->path)) now = gdb_image_mtime(gdb_dmods[i].base);
             return gdb_vfile_send_stat(fd, v->img->size, now);

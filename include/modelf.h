@@ -7,9 +7,11 @@
 //                   from the target)
 //   .eh_frame_hdr,  the module's unwind tables, read from the target when
 //   .eh_frame       GDB reads them
-//   .symtab         a function per unwind-table entry ("sub_<offset>"),
-//                   named after the export at its start when there is one,
-//                   and the exported functions the table lacks
+//   .symtab         a function per unwind-table entry, named after the
+//                   export at its start, else "syscall:<name>" for a system
+//                   call wrapper, else "sub_<offset>"; and the exported
+//                   functions the table lacks (names as the VS server gives
+//                   them)
 // Libraries are images at their offsets from the base (ET_DYN, relocated by
 // GDB); the executable is one at its load addresses (ET_EXEC), since GDB
 // does not relocate an executable it attaches to.
@@ -31,6 +33,9 @@ struct modelf_src {
     // The module's exports, offset from the base (may be NULL).
     int    (*exports)(void *ctx, modelf_sym_fn fn, void *fn_ctx);
     void    *exports_ctx;
+    // A name for a small unexported function (a system call wrapper), into
+    // out: 1, or 0 for "sub_<offset>" (may be NULL).
+    int    (*small_name)(void *ctx, uint64_t addr, char *out, size_t max);
 };
 
 struct modelf {

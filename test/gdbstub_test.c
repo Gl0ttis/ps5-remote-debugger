@@ -441,6 +441,13 @@ static void me_setup(void) {
     }
 }
 
+static int me_small_name(void *ctx, uint64_t addr, char *out, size_t max) {
+    (void)ctx;
+    if (addr != MB + 0x1000) return 0;
+    snprintf(out, max, "syscall:_umtx_op");
+    return 1;
+}
+
 static int me_exports(void *ctx, modelf_sym_fn fn, void *fn_ctx) {
     (void)ctx;
     fn(fn_ctx, 0x1100, 0x80, "my_export");
@@ -492,7 +499,7 @@ static int me_symbol(const uint8_t *b, const char *name, uint64_t *value, uint64
 
 static void t_modelf(void) {
     me_setup();
-    struct modelf_src src = {MB, 0x10000, MB + 0x3000, MB + 0x1000, MB + 0x2000, 0, me_read, NULL, me_exports, NULL};
+    struct modelf_src src = {MB, 0x10000, MB + 0x3000, MB + 0x1000, MB + 0x2000, 0, me_read, NULL, me_exports, NULL, NULL};
     struct modelf f;
     char err[96];
     int rc = modelf_build(&src, &f, err, sizeof(err));
@@ -538,6 +545,17 @@ static void t_modelf(void) {
     check(ok, "module image of the executable: ET_EXEC at the load addresses");
     free(b);
     modelf_free(&f);
+
+    // A small unexported function named by small_name (system call wrappers).
+    src.absolute = 0;
+    src.small_name = me_small_name;
+    rc = modelf_build(&src, &f, err, sizeof(err));
+    b = rc == 0 ? me_file(&f) : NULL;
+    check(b && me_symbol(b, "syscall:_umtx_op", &v, &sz) && v == 0x1000 && !me_symbol(b, "sub_1000", &v, &sz)
+          && me_symbol(b, "my_export", &v, &sz), "module image: a small function named by its wrapper name");
+    free(b);
+    modelf_free(&f);
+    src.small_name = NULL;
 
     // No unwind tables: still an image, functions from the exports.
     src.absolute = 0;

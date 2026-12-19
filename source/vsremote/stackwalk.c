@@ -508,6 +508,15 @@ static const char *syscall_name(sw_ctx *c, uint32_t num) {
     return NULL;
 }
 
+int sw_syscall_wrapper(sw_ctx *c, uint64_t addr, char *out, size_t max) {
+    uint32_t num;
+    if (!syscall_number(c, addr, &num)) return 0;
+    const char *sn = syscall_name(c, num);
+    if (sn) snprintf(out, max, "syscall:%s", sn);
+    else    snprintf(out, max, "syscall:%u", num);
+    return 1;
+}
+
 int sw_module_exports(sw_ctx *c, const sw_module *m,
                       void (*fn)(void *ctx, uint64_t off, uint64_t size, const char *name), void *ctx) {
     const mod_exports *me = module_exports(c, m);
