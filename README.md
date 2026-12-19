@@ -202,11 +202,14 @@ trusted network only.
 
 ## Cautions
 
-- **Attaching Visual Studio during a game's first minute can freeze it.**
-  Right after a game starts it runs extra startup threads for a while (Astro's
-  Playroom: about 80 instead of 48); attaching VS in that phase froze the game
-  in testing, with every version so far. Wait until the game has settled
-  (about a minute in gameplay) before attaching. Under investigation.
+- **Attaching a debugger while a game is loading can freeze it.** When a
+  debugged process stops, the PS5 kernel pauses its asynchronous disk reads
+  (APR), and detaching does not resume them. A game in the middle of loading
+  then waits forever for its reads; Astro's Playroom froze this way whenever
+  it was attached during its first minute (about 80 threads instead of 48),
+  with GDB or Visual Studio, even for a bare attach and detach. A plain
+  stop and continue without a debugger does not cause it. Wait until the game
+  has settled (about a minute into gameplay) before attaching.
 
 - **System processes are attachable.** Stopping one stops what depends on
   it: a stopped SceShellCore freezes the console's UI, a stopped SceSysCore
