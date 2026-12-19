@@ -24,6 +24,7 @@
 #include "shim/proc.h"
 #include "shim/kern_rw_fast.h"
 #include "shim/proc_field_offsets.h"
+#include "kern_dbreg.h"
 #include "fake_kernel.h"
 
 struct fk_state fk;
@@ -463,6 +464,16 @@ int kern_get_fpregs(int pid, int lwpid, void *buf) {
     struct fk_lwp *l = fk_find(lwpid);
     if (pid != FK_PID || !l) return -1;
     memcpy(buf, l->xsave, 0x340);
+    return 0;
+}
+
+int kern_get_sigstate(int pid, int lwpid, int sig, struct kern_sigstate *out) {
+    struct fk_lwp *l = fk_find(lwpid);
+    if (pid != FK_PID || !l || fk.sig_unknown || sig < 1 || sig > 32) return 1;
+    out->caught = (fk.caught_sigs >> (sig - 1)) & 1;
+    out->handler = out->caught ? 0x401200 : 0;
+    out->ignored = 0;
+    out->blocked = (l->blocked_sigs >> (sig - 1)) & 1;
     return 0;
 }
 

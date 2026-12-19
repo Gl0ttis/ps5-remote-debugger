@@ -196,6 +196,15 @@ static int ft_set_fp(vr_target *t, int pid, int tid, size_t off, const uint8_t *
     return 0;
 }
 
+static int ft_signal_handled(vr_target *t, int pid, int tid, int sig, uint64_t *handler) {
+    fake_target *f = F(t);
+    (void)pid; (void)tid;
+    if (f->sig_unknown || sig < 1 || sig > 32) return -1;
+    int h = (f->handled_sigs >> (sig - 1)) & 1;
+    if (handler) *handler = h ? 0x401200 : 0;
+    return h;
+}
+
 static int ft_suspend(vr_target *t, int pid, int tid, int delta) {
     fake_target *f = F(t);
     int i = 0;
@@ -292,7 +301,7 @@ static const vr_target_ops k_fake_ops = {
     .terminate = ft_terminate, .close = ft_close, .modules = ft_modules, .threads = ft_threads,
     .registers = ft_registers, .stack = ft_stack, .stack_range = ft_stack_range,
     .stack_token = ft_stack_token, .read_memory = ft_read_memory, .describe = NULL,
-    .write_memory = ft_write_memory, .set_register = ft_set_register, .set_fp = ft_set_fp, .suspend = ft_suspend,
+    .write_memory = ft_write_memory, .set_register = ft_set_register, .set_fp = ft_set_fp, .signal_handled = ft_signal_handled, .suspend = ft_suspend,
     .function_start = NULL, .resume = ft_resume, .stop = ft_stop, .step = ft_step,
     .poll_event = ft_poll_event, .add_breakpoint = ft_add_bp, .remove_breakpoint = ft_remove_bp,
     .breakpoint_owners = ft_bp_owners, .watchpoint_problem = ft_wp_problem,

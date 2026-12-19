@@ -914,6 +914,16 @@ static int t_set_fp(vr_target *t, int pid, int tid, size_t off, const uint8_t *b
     return rc;
 }
 
+static int t_signal_handled(vr_target *t, int pid, int tid, int sig, uint64_t *handler) {
+    ps5_target *p = P(t);
+    (void)pid;
+    if (!p->attached) return -1;
+    dbg_lock();
+    int h = dbg_signal_handled(tid, sig, handler);
+    dbg_unlock();
+    return h;
+}
+
 static int t_suspend(vr_target *t, int pid, int tid, int delta) {
     ps5_target *p = P(t);
     (void)pid;
@@ -1291,7 +1301,7 @@ static const vr_target_ops k_ps5_ops = {
     .terminate = t_terminate, .close = t_close, .modules = t_modules, .threads = t_threads,
     .registers = t_registers, .stack = t_stack, .stack_range = t_stack_range,
     .stack_token = t_stack_token, .read_memory = t_read_memory, .describe = t_describe,
-    .read_memory_prefix = t_read_memory_prefix, .write_memory = t_write_memory, .set_register = t_set_register, .set_fp = t_set_fp, .suspend = t_suspend,
+    .read_memory_prefix = t_read_memory_prefix, .write_memory = t_write_memory, .set_register = t_set_register, .set_fp = t_set_fp, .signal_handled = t_signal_handled, .suspend = t_suspend,
     .function_start = t_function_start, .resume = t_resume, .stop = t_stop, .step = t_step,
     .poll_event = t_poll_event, .add_breakpoint = t_add_breakpoint,
     .remove_breakpoint = t_remove_breakpoint, .breakpoint_owners = t_breakpoint_owners,

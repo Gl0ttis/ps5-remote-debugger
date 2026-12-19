@@ -11,3 +11,11 @@ int  kern_get_dbregs(int pid, int lwpid, void *dbreg_buf);
 int  kern_set_dbregs(int pid, int lwpid, void *dbreg_buf);
 int  kern_get_fpregs(int pid, int lwpid, void *fpu_buf);
 int  kern_get_fsgsbase(int pid, int lwpid, void *out16);
+
+// How signal sig (1-128) would reach thread lwpid of pid: its handler
+// (0 SIG_DFL, 1 SIG_IGN, else a function), whether the process catches or
+// ignores it and whether the thread blocks it.  0 = read; non-zero: the
+// kernel state did not look like FreeBSD's struct sigacts (unknown).
+#include <stdint.h>
+struct kern_sigstate { uint64_t handler; int caught, ignored, blocked; };
+int  kern_get_sigstate(int pid, int lwpid, int sig, struct kern_sigstate *out);

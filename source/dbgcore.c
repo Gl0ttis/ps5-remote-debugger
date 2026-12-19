@@ -11,6 +11,7 @@
 #include "proc_field_offsets.h"
 #include "dbgcore.h"
 #include "dbreg.h"
+#include "kern_dbreg.h"
 
 extern void    *g_proc_rw_mutex;
 
@@ -262,6 +263,23 @@ int dbg_set_fpu(int lwp, const struct dbg_fpu *in) {
         *bv |= DBG_XFEATURE_AVX;
     }
     return ptrace_elev(PT_SETXSTATE, lwp, xs, (int)xi.xsave_len) == 0 ? 0 : -1;
+}
+
+int dbg_signal_state(int lwp, int sig, struct dbg_sigstate *out) {
+    struct kern_sigstate st;
+    if (!s_pid || kern_get_sigstate(s_pid, lwp, sig, &st) != 0) return -1;
+    out->handler = st.handler;
+    out->caught = st.caught;
+    out->ignored = st.ignored;
+    out->blocked = st.blocked;
+    return 0;
+}
+
+int dbg_signal_handled(int lwp, int sig, uint64_t *handler) {
+    struct dbg_sigstate st;
+    if (dbg_signal_state(lwp, sig, &st) != 0) return -1;
+    if (handler) *handler = st.caught ? st.handler : 0;
+    return st.caught && !st.blocked && !st.ignored;
 }
 
 void dbg_get_fpu(int lwp, struct dbg_fpu *out) {

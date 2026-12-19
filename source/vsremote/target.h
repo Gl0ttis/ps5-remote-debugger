@@ -117,6 +117,9 @@ typedef struct {
     // Changes (stopped target).  0 = ok.
     int  (*write_memory)(vr_target *t, int pid, uint64_t addr, const void *buf, size_t n);
     int  (*set_register)(vr_target *t, int pid, int tid, int reg, uint64_t value);  // VR_RAX..VR_RFLAGS
+    // Optional: whether the target handles signal sig raised by thread tid
+    // (a handler, not blocked by the thread): 1 yes, 0 no, -1 cannot tell.
+    int  (*signal_handled)(vr_target *t, int pid, int tid, int sig, uint64_t *handler);
     // Optional: n bytes at off of the thread's FP image (VR_FP_*): the
     // FXSAVE area, then the YMM upper halves.  0 = written.
     int  (*set_fp)(vr_target *t, int pid, int tid, size_t off, const uint8_t *bytes, size_t n);

@@ -888,8 +888,14 @@ static void cb_async_break_complete(vr_session *s, vr_uuid *thread) {
 //
 // A fault signal is reported as the Win32 exception VS knows for it, as
 // VS's Exception Settings (its triggers) ask: "thrown" if set to break when
-// thrown; else, since the PS5 cannot tell whether the game handles the
-// signal, "unhandled" at once, as Windows would after finding no handler.
+// thrown; then, as Windows does after looking for a handler, "unhandled"
+// only if the game has no handler for the signal (or the faulting thread
+// blocks it, which kills the process); a game that handles it gets it
+// without a further stop.  When the target cannot tell, "unhandled".
+// On the PS5 a signal the process catches never stops the debugger (the
+// kernel hands it to the handler even while traced), so in practice every
+// signal seen here is unhandled; the check is a safety net, and the
+// description says why it is unhandled.
 // Neither: the signal is passed on without stopping.  Resuming delivers it.
 
 enum { STAGE_THROWN = 0x41, STAGE_UNHANDLED = 0x60 };
@@ -899,7 +905,7 @@ typedef struct {
     vr_uuid  thread;
     uint32_t code;
     int      stage, has_params;
-    char     what[160];
+    char     what[224];
 } exc_ctx;
 
 static void exception_code(const vr_event *ev, exc_ctx *x) {
@@ -993,6 +999,14 @@ static void cb_exception(vr_session *s, const vr_event *ev, const vr_uuid *threa
     x.ev = ev;
     x.thread = *thread;
     exception_code(ev, &x);
+    uint64_t handler = 0;
+    int handled = s->target->ops->signal_handled
+                  ? s->target->ops->signal_handled(s->target, s->proc.pid, ev->tid, ev->sig, &handler) : -1;
+    if (handled == 0) {                          // why it is unhandled, as `monitor signals` says
+        size_t k = strlen(x.what);
+        snprintf(x.what + k, sizeof(x.what) - k, handler ? "; the program's handler is blocked in this thread"
+                                                         : "; the program has no handler for it");
+    }
     int settings = exception_stage(s, x.code);
     vr_log("  [EXC] signal %d (code %d, address %#llx) on thread %#x at %#llx -> 0x%08X (settings %#x)",
            ev->sig, ev->sig_code, (unsigned long long)ev->fault_addr, ev->tid,
@@ -1001,6 +1015,12 @@ static void cb_exception(vr_session *s, const vr_event *ev, const vr_uuid *threa
         x.stage = STAGE_THROWN;
         cb_stopping_event(s, "XapiExceptionTriggerHitEvent", fill_exception, &x);
         if (s->cb_stop || s->closed) return;
+    }
+    if (handled == 1) {                          // first chance only, as on Windows
+        vr_log("  [EXC] the game handles signal %d (handler %#llx); passing it on",
+               ev->sig, (unsigned long long)handler);
+        s->target->ops->resume(s->target, s->proc.pid);
+        return;
     }
     if (!(settings & 0x20)) {                    // not even when unhandled
         vr_log("  [EXC] Exception Settings do not break on it; passing the signal on");

@@ -785,6 +785,59 @@ static int gdb_handle_G(int fd, const char *payload) {
     return gdb_send_ok(fd);
 }
 
+// ---- monitor commands (qRcmd) ----
+
+static int gdb_monitor_reply(int fd, const char *text) {
+    size_t n = strlen(text);
+    char *hex = (char *)malloc(2 * n + 1);
+    if (!hex) return gdb_send_error(fd, 1);
+    bin_to_hex((const uint8_t *)text, (int)n, hex);
+    hex[2 * n] = '\0';
+    int rc = gdb_send_packet(fd, hex);
+    free(hex);
+    return rc;
+}
+
+// "monitor signals": how each crash signal raised by the current thread
+// would be handled: by the program's own handler, or by the default action
+// (a crash).  The same answer decides "unhandled" for Visual Studio.
+static int gdb_monitor_signals(int fd) {
+    if (!gdb_attached()) return gdb_monitor_reply(fd, "Not attached.\n");
+    int lwp = gdb_target_lwp();
+    static const struct { int sig; const char *name; } k[] = {
+        {4, "SIGILL"}, {5, "SIGTRAP"}, {6, "SIGABRT"}, {8, "SIGFPE"},
+        {10, "SIGBUS"}, {11, "SIGSEGV"}, {12, "SIGSYS"},
+    };
+    char out[1024];
+    int len = snprintf(out, sizeof(out), "Crash signals in thread %d:\n", lwp);
+    for (size_t i = 0; i < sizeof(k) / sizeof(k[0]) && len < (int)sizeof(out); i++) {
+        struct dbg_sigstate st;
+        const char *what;
+        char buf[96];
+        if (dbg_signal_state(lwp, k[i].sig, &st) != 0) what = "unknown (signal state unreadable)";
+        else if (st.ignored) what = "ignored by the program (a fault still kills it)";
+        else if (!st.caught) what = "default action: the process crashes";
+        else if (st.blocked) { snprintf(buf, sizeof(buf), "handler 0x%llx blocked in this thread: the process crashes",
+                                        (unsigned long long)st.handler); what = buf; }
+        else { snprintf(buf, sizeof(buf), "handled by the program, handler 0x%llx",
+                        (unsigned long long)st.handler); what = buf; }
+        len += snprintf(out + len, sizeof(out) - (size_t)len, "  %-8s %s\n", k[i].name, what);
+    }
+    return gdb_monitor_reply(fd, out);
+}
+
+static int gdb_handle_qRcmd(int fd, const char *hexcmd) {
+    char cmd[128];
+    int n = hex_to_bin(hexcmd, (uint8_t *)cmd, (int)sizeof(cmd) - 1);
+    if (n < 0) return gdb_send_error(fd, 1);
+    cmd[n] = '\0';
+    if (strcmp(cmd, "signals") == 0) return gdb_monitor_signals(fd);
+    if (strcmp(cmd, "help") == 0)
+        return gdb_monitor_reply(fd, "monitor signals  how each crash signal of the current thread"
+                                     " would be handled (the program's handler, or a crash)\n");
+    return gdb_monitor_reply(fd, "Unknown monitor command; try \"monitor help\".\n");
+}
+
 // P n=v: write one register.  rax..eflags through struct reg, FP/vector
 // registers through the XSAVE state; segment registers and fs/gs_base are
 // refused.
@@ -1242,6 +1295,8 @@ static int gdb_dispatch(int fd, char *pkt, int len) {
                 return gdb_handle_qfProcessInfo(fd);
             if (strcmp(pkt, "qsProcessInfo") == 0)
                 return gdb_handle_qsProcessInfo(fd);
+            if (strncmp(pkt, "qRcmd,", 6) == 0)
+                return gdb_handle_qRcmd(fd, pkt + 6);
             if (strncmp(pkt, "qXfer:features:read:target.xml:", 31) == 0)
                 return gdb_serve_xfer(fd, pkt + 31, &gdb_target_xml, gdb_build_target_xml);
             if (strncmp(pkt, "qXfer:libraries:read::", 22) == 0)

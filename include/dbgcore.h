@@ -207,6 +207,16 @@ void dbg_get_fpu(int lwp, struct dbg_fpu *out);   // zero-filled where unreadabl
 // accepts.  Stopped target.  0 = ok.
 int  dbg_set_fpu(int lwp, const struct dbg_fpu *in);
 
+// Whether the target would handle signal sig raised by thread lwp: 1 = it
+// has a handler for it and the thread does not block it; 0 = not (default
+// action, ignored, or blocked: a fault then kills the process); -1 = cannot
+// tell.  *handler (may be NULL): the handler address when 1.
+int  dbg_signal_handled(int lwp, int sig, uint64_t *handler);
+// The detail behind it: handler (0 SIG_DFL, 1 SIG_IGN, else a function),
+// caught / ignored by the process, blocked by the thread.  0 = read.
+struct dbg_sigstate { uint64_t handler; int caught, ignored, blocked; };
+int  dbg_signal_state(int lwp, int sig, struct dbg_sigstate *out);
+
 // ---- memory ----
 // Software breakpoints are invisible: reads show the original bytes, and a
 // write over one updates the byte it restores (the int3 stays).

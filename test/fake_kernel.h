@@ -32,6 +32,7 @@ struct fk_lwp {
     int      pl_flags;          // PT_LWPINFO pl_flags of a thread event stop
     int      exiting;           // its exit event was reported: gone at the next resume
     uint8_t  xsave[0x400];      // XSAVE image (PT_GET/SETXSTATE, kern_get_fpregs)
+    uint32_t blocked_sigs;      // td_sigmask (bit sig-1)
 };
 
 // A status wait4 will report once the process runs and `at` has passed:
@@ -59,6 +60,8 @@ struct fk_state {
     int lwp_events;             // PT_LWP_EVENTS on: thread births and exits stop it
     int lwp_events_sticky;      // PT_LWP_EVENTS(0) leaves them on (events already queued)
     int no_xstate;              // PT_GETXSTATE_INFO fails: FP writes use PT_SETFPREGS
+    uint32_t caught_sigs;       // signals the process has a handler for (bit sig-1)
+    int sig_unknown;            // kern_get_sigstate cannot tell
 
     // its memory: [FK_MEM_BASE, FK_MEM_BASE + FK_MEM_SIZE)
     uint8_t mem[FK_MEM_SIZE];
