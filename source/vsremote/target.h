@@ -37,6 +37,10 @@ enum { VR_RAX, VR_RBX, VR_RCX, VR_RDX, VR_RSI, VR_RDI, VR_RBP, VR_RSP,
        VR_R8, VR_R9, VR_R10, VR_R11, VR_R12, VR_R13, VR_R14, VR_R15, VR_NGP,
        VR_RIP = VR_NGP, VR_RFLAGS };       // set_register only
 
+// The FP image set_fp writes into: FXSAVE layout, then ymm0h-15h.
+enum { VR_FP_FCW = 0x00, VR_FP_FSW = 0x02, VR_FP_FTW = 0x04, VR_FP_MXCSR = 0x18,
+       VR_FP_ST0 = 0x20, VR_FP_XMM0 = 0xA0, VR_FP_YMMH0 = 0x200, VR_FP_SIZE = 0x300 };
+
 typedef struct {
     uint64_t gp[VR_NGP];
     uint64_t rip, rflags;
@@ -113,6 +117,9 @@ typedef struct {
     // Changes (stopped target).  0 = ok.
     int  (*write_memory)(vr_target *t, int pid, uint64_t addr, const void *buf, size_t n);
     int  (*set_register)(vr_target *t, int pid, int tid, int reg, uint64_t value);  // VR_RAX..VR_RFLAGS
+    // Optional: n bytes at off of the thread's FP image (VR_FP_*): the
+    // FXSAVE area, then the YMM upper halves.  0 = written.
+    int  (*set_fp)(vr_target *t, int pid, int tid, size_t off, const uint8_t *bytes, size_t n);
     // Freeze / thaw: delta +1 / -1 changes the thread's suspension count, 0
     // reads it.  Returns the count before the call, or -1.
     int  (*suspend)(vr_target *t, int pid, int tid, int delta);

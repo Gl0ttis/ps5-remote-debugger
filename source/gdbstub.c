@@ -544,7 +544,8 @@ static const struct gdb_reg_map gdb_core_regs[] = {
     {0x86, 2, 4}, {0x84, 2, 4}, {0x7C, 2, 4}, {0x7E, 2, 4},   // ds es fs gs
 };
 #define NUM_CORE_REGS   ((int)(sizeof(gdb_core_regs) / sizeof(gdb_core_regs[0])))
-#define NUM_WRITABLE_REGS 18   // rax..eflags; segment and FP registers are never written
+#define NUM_WRITABLE_REGS 18   // rax..eflags in struct reg; segment registers are never
+                               // written, FP/vector ones go through dbg_set_fpu
 
 
 static int gdb_reg_size(int regnum) {
@@ -618,6 +619,35 @@ static int gdb_collect_regs(int lwpid, uint8_t out[GDB_REGS_BYTES]) {
     memcpy(p, &fpu.gs_base, 8);          p += 8;
     memcpy(p, fpu.ymmh, 0x100);                           // ymm0h-15h (zero without AVX)
     return 0;
+}
+
+// An FP/vector register (GDB numbering, regnum >= REG_ST0) from wire bytes
+// into an FP state: st0-7, the x87 control/status/tag/pointer registers,
+// xmm0-15, mxcsr, ymm0h-15h.  fs_base/gs_base are not writable here: -1.
+static int gdb_fp_set(struct dbg_fpu *f, int regnum, const uint8_t *v) {
+    uint8_t *fx = f->fx;
+    if (regnum >= REG_ST0 && regnum < REG_FCTRL) { memcpy(fx + 0x20 + 16 * (regnum - REG_ST0), v, 10); return 0; }
+    if (regnum >= REG_XMM0 && regnum < REG_MXCSR) { memcpy(fx + 0xA0 + 16 * (regnum - REG_XMM0), v, 16); return 0; }
+    if (regnum == REG_MXCSR) { memcpy(fx + 0x18, v, 4); return 0; }
+    if (regnum >= REG_YMM0H && regnum < REG_YMM0H + 16) { memcpy(f->ymmh + 16 * (regnum - REG_YMM0H), v, 16); return 0; }
+    switch (regnum - REG_FCTRL) {
+    case 0: memcpy(fx + 0x00, v, 2); return 0;                      // fctrl
+    case 1: memcpy(fx + 0x02, v, 2); return 0;                      // fstat
+    case 2: {                                                       // ftag: full -> abridged
+        uint16_t full = (uint16_t)(v[0] | v[1] << 8);
+        uint8_t abridged = 0;
+        for (int i = 0; i < 8; i++)
+            if (((full >> (2 * i)) & 3) != 3) abridged |= (uint8_t)(1u << i);
+        fx[0x04] = abridged;
+        return 0;
+    }
+    case 3: memcpy(fx + 0x0C, v, 2); return 0;                      // fiseg
+    case 4: memcpy(fx + 0x08, v, 4); return 0;                      // fioff
+    case 5: memcpy(fx + 0x14, v, 2); return 0;                      // foseg
+    case 6: memcpy(fx + 0x10, v, 4); return 0;                      // fooff
+    case 7: fx[0x06] = v[0]; fx[0x07] = (uint8_t)((fx[0x07] & 0xF8) | (v[1] & 0x07)); return 0;   // fop
+    }
+    return -1;
 }
 
 static int gdb_reg_offset(int regnum) {
@@ -737,7 +767,53 @@ static int gdb_handle_G(int fd, const char *payload) {
     if (dbg_set_regs(lwpid, regs) != 0)
         return gdb_send_error(fd, 3);
 
+    // The FP/vector block, when GDB sent the whole register set: everything
+    // from st0 on except fs_base/gs_base, in one write.
+    if (strlen(payload) >= (size_t)GDB_REGS_BYTES * 2) {
+        struct dbg_fpu f;
+        dbg_get_fpu(lwpid, &f);
+        for (int r = REG_ST0; r < NUM_GDB_REGS; r++) {
+            uint8_t v[16];
+            int size = gdb_reg_size(r);
+            if (hex_to_bin(payload + 2 * gdb_reg_offset(r), v, size) != size)
+                return gdb_send_error(fd, 1);
+            gdb_fp_set(&f, r, v);
+        }
+        if (dbg_set_fpu(lwpid, &f) != 0)
+            return gdb_send_error(fd, 3);
+    }
     return gdb_send_ok(fd);
+}
+
+// P n=v: write one register.  rax..eflags through struct reg, FP/vector
+// registers through the XSAVE state; segment registers and fs/gs_base are
+// refused.
+static int gdb_handle_P(int fd, const char *payload) {
+    if (!gdb_attached())
+        return gdb_send_error(fd, 1);
+    const char *eq = strchr(payload, '=');
+    if (!eq) return gdb_send_error(fd, 1);
+    uint64_t regnum = hex_to_u64(payload);
+    if (regnum >= NUM_GDB_REGS) return gdb_send_error(fd, 1);
+    int lwpid = gdb_target_lwp();
+    if (lwpid == 0) return gdb_send_error(fd, 2);
+
+    int size = gdb_reg_size((int)regnum);
+    uint8_t v[16];
+    if (hex_to_bin(eq + 1, v, size) != size) return gdb_send_error(fd, 1);
+
+    if (regnum < NUM_WRITABLE_REGS) {
+        uint8_t regs[DBG_REG_SIZE];
+        if (dbg_get_regs(lwpid, regs) != 0) return gdb_send_error(fd, 2);
+        const struct gdb_reg_map *m = &gdb_core_regs[regnum];
+        memcpy(regs + m->off, v, m->gdb_size < m->src_size ? m->gdb_size : m->src_size);
+        return dbg_set_regs(lwpid, regs) == 0 ? gdb_send_ok(fd) : gdb_send_error(fd, 3);
+    }
+    if (regnum < REG_ST0) return gdb_send_error(fd, 1);       // segment registers
+    struct dbg_fpu f;
+    dbg_get_fpu(lwpid, &f);
+    if (gdb_fp_set(&f, (int)regnum, v) != 0) return gdb_send_error(fd, 1);
+    return dbg_set_fpu(lwpid, &f) == 0 ? gdb_send_ok(fd) : gdb_send_error(fd, 3);
 }
 
 static int gdb_handle_p(int fd, const char *payload) {
@@ -1104,6 +1180,9 @@ static int gdb_dispatch(int fd, char *pkt, int len) {
 
         case 'p':
             return gdb_handle_p(fd, pkt + 1);
+
+        case 'P':
+            return gdb_handle_P(fd, pkt + 1);
 
         case 'm':
             return gdb_handle_m(fd, pkt + 1);

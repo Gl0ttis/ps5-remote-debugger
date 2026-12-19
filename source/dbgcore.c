@@ -230,8 +230,39 @@ int dbg_set_regs(int lwp, const uint8_t reg[DBG_REG_SIZE]) {
 // component the CPU left in its init state is not written to memory by
 // XSAVEOPT, so its bytes there may be stale.  PT_GETFPREGS (FXSAVE, no AVX)
 // is the fallback.
+
 #define XSAVE_HDR_BV   0x200
 #define XSAVE_YMMH     0x240
+
+// FP/vector state write.  Through PT_SETXSTATE where the kernel offers it
+// (one XSAVE image: x87, SSE and the YMM upper halves), else PT_SETFPREGS
+// (FXSAVE: no AVX).  The image starts as the kernel's own, so its XSAVE
+// header and reserved bytes are valid; only the register fields change, and
+// MXCSR keeps to mxcsr_mask (a reserved bit would fault the kernel's restore).
+int dbg_set_fpu(int lwp, const struct dbg_fpu *in) {
+    static uint8_t xs[4096] __attribute__((aligned(64)));
+    struct ptrace_xstate_info xi = {0, 0};
+    int xstate = ptrace_elev(PT_GETXSTATE_INFO, lwp, &xi, sizeof(xi)) == 0
+                 && xi.xsave_len >= 0x340 && xi.xsave_len <= sizeof(xs);
+    memset(xs, 0, sizeof(xs));
+    if (xstate) {
+        if (ptrace_elev(PT_GETXSTATE, lwp, xs, (int)xi.xsave_len) != 0) return -1;
+    } else if (ptrace_elev(PT_GETFPREGS, lwp, xs, 0) != 0) {
+        return -1;
+    }
+    memcpy(xs, in->fx, 0x1C);                                 // fcw .. fdp, mxcsr
+    memcpy(xs + 0x20, in->fx + 0x20, 0x180);                  // st0-7, xmm0-15
+    uint32_t mask = *(const uint32_t *)(xs + 0x1C);
+    *(uint32_t *)(xs + 0x18) &= mask ? mask : 0xFFBF;
+    if (!xstate) return ptrace_elev(PT_SETFPREGS, lwp, xs, 0) == 0 ? 0 : -1;
+    uint64_t *bv = (uint64_t *)(xs + XSAVE_HDR_BV);
+    *bv |= (DBG_XFEATURE_X87 | DBG_XFEATURE_SSE) & xi.xsave_mask;
+    if (xi.xsave_mask & DBG_XFEATURE_AVX) {
+        memcpy(xs + XSAVE_YMMH, in->ymmh, sizeof(in->ymmh));
+        *bv |= DBG_XFEATURE_AVX;
+    }
+    return ptrace_elev(PT_SETXSTATE, lwp, xs, (int)xi.xsave_len) == 0 ? 0 : -1;
+}
 
 void dbg_get_fpu(int lwp, struct dbg_fpu *out) {
     memset(out, 0, sizeof(*out));

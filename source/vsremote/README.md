@@ -111,7 +111,9 @@ client that can reach these ports. Only run it on a network you trust.
 - **Memory and disassembly:** Memory, Disassembly and Watch windows read the
   target. Our own software breakpoints are invisible in reads.
 - **Watch expressions on registers:** VS's expression bytecode
-  (`ExecuteQuery`), covering register reads, constants and conversions.
+  (`ExecuteQuery`), covering register reads, constants and conversions
+  (integer and float), and vector registers in Watch (`XMM1`, `YMM1`, with
+  their `m128_f32`-style fields).
 
 ### Changing a stopped process
 - **Memory:** edits in the Memory window are written to the target. Writing
@@ -120,6 +122,11 @@ client that can reach these ports. Only run it on a network you trust.
   and RFLAGS, for the top frame of a thread: in the Registers or Autos window
   (type hex digits, without `0x`), or as an assignment in Watch, e.g.
   `rip = 0x...`.
+- **x87, SSE and AVX registers:** MXCSR, ST0-ST7 and the x87 control and
+  status words in the Registers window. XMM and YMM registers in the Watch
+  window: add `XMM1` or `YMM1` and edit one of its fields (e.g.
+  `m128_f32[0]`). VS's Registers window does not offer to edit vector
+  registers, with any remote debugger.
 - **Set Next Statement:** click the target instruction in the Disassembly
   window, then press **Ctrl+Shift+F10**. The Disassembly window's context
   menu item often does nothing, on Windows targets too: it is a VS quirk,
@@ -200,7 +207,6 @@ order of usefulness:
 | Feature | What it needs |
 |---|---|
 | **"Unhandled" only when it is.** A crash VS is not set to break on when thrown is reported as unhandled without checking whether the game handles the signal. | Read the game's signal handlers (the kernel's per-process signal actions). |
-| **Editing x87, SSE and AVX registers.** | dbgcore can read the FPU state but not write it. |
 | **Saving a dump** (Debug > Save Dump As). | A minidump writer over dbgcore's memory and register access. |
 | **Launching a process** (F5 instead of attach). | Starting a title from the payload; out of scope for now. |
 | **Symbols and source-level debugging**, and return values after Step Out (VS shows them only with symbols). | VS needs PDBs. PS5 modules carry no debug info, so names come from exports only. |

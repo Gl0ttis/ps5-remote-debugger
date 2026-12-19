@@ -34,6 +34,11 @@
 #define PT_GETREGS      33
 #define PT_SETREGS      34
 #define PT_GETFPREGS    35
+#define PT_SETFPREGS    36
+#define PT_GETXSTATE_INFO 68
+#define PT_GETXSTATE    69
+#define PT_SETXSTATE    70
+struct ptrace_xstate_info { uint64_t xsave_mask; uint32_t xsave_len; };
 #define PT_GETDBREGS    37
 #define PT_SETDBREGS    38
 

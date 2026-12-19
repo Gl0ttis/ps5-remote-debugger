@@ -348,7 +348,15 @@ long ptrace_raw(int op, int id, void *addr, int data) {
         if (fk.setregs_fail) { errno = EIO; return -1; }
         memcpy(l->regs, addr, sizeof(l->regs));
         return 0;
-    case PT_GETFPREGS: memset(addr, 0, 0x340); return 0;
+    case PT_GETFPREGS: memcpy(addr, l->xsave, 512); return 0;
+    case PT_SETFPREGS: memcpy(l->xsave, addr, 512); fk.n_setfp++; return 0;
+    case PT_GETXSTATE_INFO:
+        if (fk.no_xstate) { errno = 22; return -1; }
+        ((struct ptrace_xstate_info *)addr)->xsave_mask = 7;
+        ((struct ptrace_xstate_info *)addr)->xsave_len = sizeof(l->xsave);
+        return 0;
+    case PT_GETXSTATE: memcpy(addr, l->xsave, sizeof(l->xsave)); return 0;
+    case PT_SETXSTATE: memcpy(l->xsave, addr, sizeof(l->xsave)); fk.n_setxstate++; return 0;
     case PT_GETDBREGS:
         fk.n_getdbregs_ptrace++;
         memcpy(addr, l->dbregs, sizeof(l->dbregs));
@@ -452,8 +460,9 @@ int kern_set_dbregs(int pid, int lwpid, void *buf) {
 }
 
 int kern_get_fpregs(int pid, int lwpid, void *buf) {
-    (void)pid; (void)lwpid;
-    memset(buf, 0, 0x340);
+    struct fk_lwp *l = fk_find(lwpid);
+    if (pid != FK_PID || !l) return -1;
+    memcpy(buf, l->xsave, 0x340);
     return 0;
 }
 

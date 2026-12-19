@@ -31,6 +31,7 @@ struct fk_lwp {
     int      si_valid, si_signo, si_code;
     int      pl_flags;          // PT_LWPINFO pl_flags of a thread event stop
     int      exiting;           // its exit event was reported: gone at the next resume
+    uint8_t  xsave[0x400];      // XSAVE image (PT_GET/SETXSTATE, kern_get_fpregs)
 };
 
 // A status wait4 will report once the process runs and `at` has passed:
@@ -57,6 +58,7 @@ struct fk_state {
     int nev;
     int lwp_events;             // PT_LWP_EVENTS on: thread births and exits stop it
     int lwp_events_sticky;      // PT_LWP_EVENTS(0) leaves them on (events already queued)
+    int no_xstate;              // PT_GETXSTATE_INFO fails: FP writes use PT_SETFPREGS
 
     // its memory: [FK_MEM_BASE, FK_MEM_BASE + FK_MEM_SIZE)
     uint8_t mem[FK_MEM_SIZE];
@@ -103,7 +105,7 @@ struct fk_state {
     int sends_locked;                     // sceNetSend calls
 
     // what happened
-    int n_attach, n_detach, n_continue, n_step, n_suspend, n_setdbregs;
+    int n_attach, n_detach, n_continue, n_step, n_suspend, n_setdbregs, n_setfp, n_setxstate;
     int n_getdbregs_ptrace, n_getdbregs_kern;
     char log[4096];             // space-separated ptrace/kill calls
 };

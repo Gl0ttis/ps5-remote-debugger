@@ -202,6 +202,10 @@ int  dbg_freeze(int lwp, int frozen);
 int  dbg_get_regs(int lwp, uint8_t reg[DBG_REG_SIZE]);
 int  dbg_set_regs(int lwp, const uint8_t reg[DBG_REG_SIZE]);
 void dbg_get_fpu(int lwp, struct dbg_fpu *out);   // zero-filled where unreadable
+// Write x87/SSE state (fx: fcw..xmm15; the mxcsr_mask and the reserved tail
+// are kept) and, with AVX, ymmh.  MXCSR is masked to the bits the CPU
+// accepts.  Stopped target.  0 = ok.
+int  dbg_set_fpu(int lwp, const struct dbg_fpu *in);
 
 // ---- memory ----
 // Software breakpoints are invisible: reads show the original bytes, and a

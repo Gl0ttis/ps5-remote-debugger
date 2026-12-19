@@ -98,10 +98,12 @@ typedef void (*vr_job)(vr_session *s, intptr_t arg);
 
 // A compiled IL instruction (handlers.c).
 #define VR_MAX_IL    64
+#define VR_IL_BYTES  32          // the widest IL value: a YMM register
 typedef struct {
     uint8_t  op, type, type2, n;
-    uint8_t  bytes[16];          // PushConstant
+    uint8_t  bytes[VR_IL_BYTES]; // PushConstant
     int64_t  arg;                // register id, memory size, jump target, local index
+    int64_t  arg2;               // PushRegisterPseudoAddress: byte offset
     vr_uuid  id;                 // the instruction's UniqueId (a result's SourceId)
 } il_ins;
 
@@ -111,7 +113,7 @@ typedef struct {
     vr_uuid  bp;
     int      has_expr, when_changed, nprog, has_last;
     il_ins   prog[VR_MAX_IL];
-    struct { vr_uuid source; uint8_t bytes[16]; size_t n; } last;   // when changed: previous value
+    struct { vr_uuid source; uint8_t bytes[VR_IL_BYTES]; size_t n; } last;   // when changed: previous value
     int      has_hc, hc_op;
     uint32_t hc_operand, count;
 } vr_bp_cond;
