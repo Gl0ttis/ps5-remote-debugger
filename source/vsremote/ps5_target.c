@@ -30,7 +30,7 @@
 
 extern int sceKernelUsleep(unsigned int usec);
 
-#define MAX_EVENTS      32
+#define MAX_EVENTS      128
 #define MAX_BPS         64
 #define MAX_OWNERS      8
 #define MAX_AT_BP       64
@@ -115,6 +115,36 @@ static void push_event(ps5_target *p, const vr_event *ev) {
         return;
     }
     p->events[p->nevents++] = *ev;
+}
+
+// Thread births and exits dbgcore recorded while the target ran (dbgcore.h):
+// the thread list is kept current, and each is passed on to VS, before any
+// stop that follows them.  Room is kept for the stop itself; a thread event
+// that does not fit is caught by the session's comparison at the next stop.
+static void take_thread_events(ps5_target *p) {
+    struct dbg_thread_event te;
+    while (dbg_next_thread_event(&te)) {
+        int i = 0;
+        while (i < p->nthreads && p->threads[i].tid != te.lwp) i++;
+        if (te.born && i == p->nthreads) {
+            vr_thread *th = (vr_thread *)realloc(p->threads, (size_t)(p->nthreads + 1) * sizeof(vr_thread));
+            if (th) {
+                p->threads = th;
+                memset(&th[p->nthreads], 0, sizeof(th[0]));
+                th[p->nthreads].tid = te.lwp;
+                p->nthreads++;
+            }
+        } else if (!te.born && i < p->nthreads) {
+            p->threads[i] = p->threads[--p->nthreads];
+        }
+        if (p->nevents < MAX_EVENTS - 4) {
+            vr_event ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = te.born ? VR_EV_THREAD_CREATED : VR_EV_THREAD_EXITED;
+            ev.tid = te.lwp;
+            push_event(p, &ev);
+        }
+    }
 }
 
 // ---- caches -------------------------------------------------------------------
@@ -360,6 +390,7 @@ static int fault_signal(int sig);
 static int stop_signal(int sig);
 
 static int handle_stop(ps5_target *p, const struct dbg_stop *st, int report) {
+    take_thread_events(p);                  // before the stop, as they happened
     vr_event ev;
     memset(&ev, 0, sizeof(ev));
     if (st->kind != DBG_STOPPED) {
@@ -646,6 +677,10 @@ static int t_attach(vr_target *t, int pid) {
         p->pid = pid;
         p->gen++;
         refresh_after_stop(p);
+        // Threads created and ended while the target runs are reported to VS
+        // as they happen (take_thread_events), not only at the next stop.
+        if (dbg_set_thread_events(1) != 0)
+            vr_log("  [ps5] thread events unavailable: threads are updated at stops");
         vr_log("  [ps5] attached to pid %d: %d threads, %d modules", pid, p->nthreads, p->nmods);
     } else {
         vr_log("  [ps5] attach to pid %d refused (busy, the debugger itself, or not attachable)", pid);
@@ -981,6 +1016,7 @@ static int t_poll_event(vr_target *t, vr_event *ev) {
         dbg_lock();
         struct dbg_stop st;
         if (dbg_running() && dbg_poll(&st)) handle_stop(p, &st, 1);
+        else take_thread_events(p);
         dbg_unlock();
     }
     if (!p->nevents) return 0;

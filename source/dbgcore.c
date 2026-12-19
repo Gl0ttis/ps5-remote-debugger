@@ -52,6 +52,9 @@ static struct swbp_slot   s_bps[DBG_MAX_SWBP];
 static struct dbg_hw_slot s_hw[DBG_MAX_HW];
 #define DBG_MAX_FROZEN 64
 static int      s_frozen[DBG_MAX_FROZEN];   // threads frozen by the client
+static int      s_thread_events;   // PT_LWP_EVENTS on
+static struct dbg_thread_event s_tev[DBG_MAX_THREAD_EVENTS];
+static int      s_tev_head, s_tev_n, s_tev_lost;
 static int      s_nfrozen;
 static int      s_step_thawed;     // a frozen thread let run for one step
 static int      s_hw_dirty;        // debug registers may not match s_hw[]
@@ -145,6 +148,8 @@ void dbg_reset(void) {
     s_interrupted = 0;
     s_stale_sigstop = 0;
     s_step_lwp = 0;
+    s_thread_events = 0;
+    s_tev_head = s_tev_n = s_tev_lost = 0;
     s_stop_signal = 0;
     s_stop_dr6 = 0;
     s_nfrozen = 0;
@@ -732,6 +737,85 @@ static void stop_siginfo(struct dbg_stop *out) {
     memcpy(&out->si_addr, li + 0x48, 8);                // pl_siginfo.si_addr
 }
 
+// ---- thread events ----
+
+#define PL_FLAG_BORN   0x100
+#define PL_FLAG_EXITED 0x200
+
+int dbg_set_thread_events(int on) {
+    if (!dbg_attached() || s_running) return -1;
+    if (ptrace_elev(PT_LWP_EVENTS, s_pid, NULL, on ? 1 : 0) != 0) return -1;
+    s_thread_events = on ? 1 : 0;
+    return 0;
+}
+
+int dbg_next_thread_event(struct dbg_thread_event *ev) {
+    if (!s_tev_n) return 0;
+    *ev = s_tev[s_tev_head];
+    s_tev_head = (s_tev_head + 1) % DBG_MAX_THREAD_EVENTS;
+    s_tev_n--;
+    return 1;
+}
+
+int dbg_thread_events_lost(void) {
+    int lost = s_tev_lost;
+    s_tev_lost = 0;
+    return lost;
+}
+
+// The stopped process's stop is a thread event: 1 born, 2 exited, 0 not one
+// (another SIGTRAP).  *lwp: the thread.  Checked before any trap
+// classification: the event carries no siginfo, and taken for an int3 hit it
+// would have rip moved back.
+static int thread_event(int *lwp) {
+    uint8_t li[160];
+    if (ptrace_elev(PT_LWPINFO, s_pid, li, (int)sizeof(li)) != 0) return 0;
+    uint32_t flags = *(uint32_t *)(li + 0x08);     // pl_flags
+    *lwp = *(int32_t *)li;                         // pl_lwpid
+    if (flags & PL_FLAG_BORN) return 1;
+    if (flags & PL_FLAG_EXITED) return 2;
+    return 0;
+}
+
+static void remove_lwp(int *list, int *n, int lwp) {
+    for (int i = 0; i < *n; i++)
+        if (list[i] == lwp) { list[i] = list[--*n]; return; }
+}
+
+// Queue the event and keep the run state consistent with it.  -1 when the
+// run cannot go on as it was (the stepping thread exited).
+static int on_thread_event(int lwp, int born) {
+    if (s_tev_n < DBG_MAX_THREAD_EVENTS) {
+        s_tev[(s_tev_head + s_tev_n) % DBG_MAX_THREAD_EVENTS] =
+            (struct dbg_thread_event){lwp, born};
+        s_tev_n++;
+    } else {
+        s_tev_lost = 1;
+    }
+    if (born) {
+        // Born during a single step that holds the other threads: held too.
+        if (s_suspended) {
+            int *grown = (int *)realloc(s_suspended, (size_t)(s_suspended_n + 1) * sizeof(int));
+            if (grown) {
+                s_suspended = grown;
+                if (ptrace_elev(PT_SUSPEND, lwp, NULL, 0) != -1)
+                    s_suspended[s_suspended_n++] = lwp;
+            }
+        }
+        return 0;
+    }
+    remove_lwp(s_frozen, &s_nfrozen, lwp);
+    if (s_step_thawed == lwp) s_step_thawed = 0;
+    if (s_step_lwp == lwp) {
+        // The stepping thread ended: there is no step to finish, and the
+        // threads held for it must not stay held.
+        s_step_lwp = 0;
+        resume_others(1);
+        return -1;
+    }
+    return 0;
+}
+
 int dbg_poll(struct dbg_stop *out) {
     memset(out, 0, sizeof(*out));
     if (!dbg_attached()) {
@@ -757,6 +841,22 @@ int dbg_poll(struct dbg_stop *out) {
             s_stale_sigstop = 0;
             if (ptrace_resume(s_step_lwp) != -1) return 0;
         }
+        if (sig == 5 && s_thread_events) {
+            int lwp = 0;
+            int ev = thread_event(&lwp);
+            if (ev) {
+                // Not a stop for the front end: record it and let the target
+                // go on as it was.  Only if that resume fails is it reported.
+                if (on_thread_event(lwp, ev == 1) == 0 && ptrace_resume(s_step_lwp) != -1)
+                    return 0;
+                out->kind = DBG_STOPPED;
+                out->lwp = dbg_first_thread();
+                out->reason = DBG_R_INTERRUPT;
+                out->interrupted = 1;
+                sig = 2;
+                goto report;
+            }
+        }
         out->kind = DBG_STOPPED;
         out->lwp = dbg_stopped_thread();
         if (s_interrupted && sig == SIGSTOP_NUM) {
@@ -774,6 +874,7 @@ int dbg_poll(struct dbg_stop *out) {
             out->reason = DBG_R_SIGNAL;
             stop_siginfo(out);
         }
+    report:
         if (sig != 5) s_stop_dr6 = 0;
         if (s_interrupted && !out->interrupted)
             s_stale_sigstop = 1;              // our SIGSTOP is still pending
@@ -1087,6 +1188,11 @@ int dbg_detach(void) {
         // it is not let go: it would stop for the pending SIGSTOP with no
         // debugger to resume it.
     }
+
+    // No more thread events: the drain below would only collect them.
+    if (s_thread_events && !s_running
+        && ptrace_elev(PT_LWP_EVENTS, s_pid, NULL, 0) == 0)
+        s_thread_events = 0;
 
     // Restore the int3 bytes.  One that cannot be restored and is still
     // there would crash the process at its next hit once untraced.  Threads

@@ -83,7 +83,11 @@ client that can reach these ports. Only run it on a network you trust.
 - **Modules:** every loaded module (`eboot.bin`, the `.sprx` libraries) with
   base and size, from the kernel's dynlib list.
 - **Threads:** all threads with their kernel names (e.g. "Draw Geometry",
-  "SceSndzRenderThread").
+  "SceSndzRenderThread"). Threads created and ended while the process runs
+  are reported to VS as they happen, as msvsmon does (VS's Output window
+  shows each exit). The kernel stops the process briefly at each one (about
+  a millisecond in testing); the names of new threads appear at the next
+  break.
 - **Call stacks:** Call Stack and Parallel Stacks for every thread.
   - Unwinding uses the modules' DWARF CFI (`.eh_frame`), so it works through
     functions without frame pointers.
@@ -188,7 +192,7 @@ order of usefulness:
 
 | Feature | What it needs |
 |---|---|
-| **Modules and threads appearing while the target runs.** Today the lists are refreshed at each stop. | Report load/unload and thread create/exit while running, e.g. by polling the kernel lists. |
+| **Modules loaded or unloaded while the target runs.** Today the module list is refreshed at each stop. | The kernel has no event for module loads: polling its module list while running, or a breakpoint in the loader. |
 | **"Unhandled" only when it is.** A crash VS is not set to break on when thrown is reported as unhandled without checking whether the game handles the signal. | Read the game's signal handlers (the kernel's per-process signal actions). |
 | **Editing x87, SSE and AVX registers.** | dbgcore can read the FPU state but not write it. |
 | **Saving a dump** (Debug > Save Dump As). | A minidump writer over dbgcore's memory and register access. |

@@ -30,6 +30,7 @@
 #define PT_CLEARSTEP    16
 #define PT_SUSPEND      18
 #define PT_RESUME       19
+#define PT_LWP_EVENTS   24
 #define PT_GETREGS      33
 #define PT_SETREGS      34
 #define PT_GETFPREGS    35
