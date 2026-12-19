@@ -104,7 +104,7 @@ client that can reach these ports. Only run it on a network you trust.
   - exported functions by name (with `nids.csv`) or raw NID;
   - other functions as `sub_<offset>+0x..`, from the unwind tables' function
     starts;
-  - system-call wrappers as `syscall:<name>`, e.g. `syscall:_umtx_op`.
+  - system-call wrappers as `syscall.<name>`, e.g. `syscall._umtx_op`.
 - **Registers:** general purpose, segments, RFLAGS, x87 (ST0-7, control,
   status, tag), MMX, SSE (XMM0-15, MXCSR) and AVX (YMM0-15), plus fs/gs base.
   Caller frames get their unwound RIP, RSP, RBP, RBX and R12-R15.
@@ -174,6 +174,22 @@ its result, and the writes are allowed.
 - **Return values** after Step Out are sent to VS. VS only displays them when
   it has symbols for the function, so with PS5 modules they stay hidden.
 
+### Saving a dump
+**Debug > Save Dump As** while the process is stopped (Break All, or at a
+breakpoint or crash). "Minidump" holds every thread with its registers, the
+stacks and the code around each thread's position; "Minidump with Heap"
+also the process's memory, up to 2 GB (stacks and code first, then ordinary
+memory, then GPU-accessible memory smallest region first). The payload
+writes the file in `/data/ps5-remote-debugger/dumps`, VS copies it to the PC
+in 256 KiB pieces and the payload deletes its copy. A crash the process is
+stopped on is recorded as the dump's exception. A 2 GB heap dump of a game
+takes about 2 minutes, with the game stopped.
+
+Open the file with **File > Open > File**, then **Debug with Native Only**:
+registers, memory, disassembly and threads are as they were. Call stacks
+past the first frame are guesses there, since PS5 modules have no Windows
+unwind data (a live session walks the stack on the console instead).
+
 ### Crashes as exceptions
 A crash signal stops VS with its usual "Exception thrown" dialog, under the
 Win32 exception VS knows for it, so Exception Settings applies:
@@ -212,7 +228,6 @@ order of usefulness:
 
 | Feature | What it needs |
 |---|---|
-| **Saving a dump** (Debug > Save Dump As). | A minidump writer over dbgcore's memory and register access. |
 | **Launching a process** (F5 instead of attach). | Starting a title from the payload; out of scope for now. |
 | **Symbols and source-level debugging**, and return values after Step Out (VS shows them only with symbols). | VS needs PDBs. PS5 modules carry no debug info, so names come from exports only. |
 | **Diagnostic Tools window** (CPU and memory graphs). | Refused on purpose: VS tries to deploy a Windows collector DLL. |

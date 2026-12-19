@@ -29,6 +29,7 @@ typedef struct {
     int       fp_writes;
     uint32_t  handled_sigs;     // bit sig-1: the fake game has a handler for sig
     int       sig_unknown;      // signal_handled cannot tell
+    int       dump_heap, dump_exc;   // the last write_dump's kind and crash signal
     struct { int tid, count; } susp[8];
     int       nsusp;
 } fake_target;

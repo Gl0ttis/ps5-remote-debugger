@@ -295,12 +295,33 @@ void vr_add_job(vr_session *s, vr_job fn, intptr_t arg) {
     s->njobs++;
 }
 
+// A DkmFileTransferStream VS opens on a dump it asked for (Save Dump As);
+// streams on any other file are not ours to serve.
+static void register_transfer(vr_session *s, vr_node *o, const vr_uuid *id) {
+    vr_node *p = vr_find(o, "RemoteFilePath");
+    if (!p || p->value.kind != VR_V_STR) return;
+    int d = -1;
+    for (int i = 0; i < VR_MAX_DUMPS; i++)
+        if (s->dumps[i].used && strlen(s->dumps[i].vs_path) == p->value.len
+            && !memcmp(s->dumps[i].vs_path, p->value.data, p->value.len)) d = i;
+    if (d < 0) return;
+    for (int i = 0; i < VR_MAX_DUMPS; i++)
+        if (!s->xfers[i].used) {
+            s->xfers[i].used = 1;
+            s->xfers[i].id = *id;
+            s->xfers[i].dump = d;
+            s->xfers[i].fd = -1;
+            return;
+        }
+}
+
 static void register_new_objects(vr_session *s, vr_msg *m) {
     vr_node *new = vr_path(m->body, "Header", "NewObjects", NULL);
     for (vr_node *o = new ? new->child : NULL; o; o = o->next) {
         vr_vsobj obj;
         memset(&obj, 0, sizeof(obj));
         if (vr_get_uuid(vr_find(o, "UniqueId"), &obj.id)) continue;
+        if (strcmp(o->name, "DkmFileTransferStream") == 0) { register_transfer(s, o, &obj.id); continue; }
         if (strcmp(o->name, "DkmRuntimeInstructionBreakpoint") == 0) {
             obj.type = VR_OBJ_INSTR_BP;
             obj.address = vr_get_u64(vr_path(o, "InstructionAddress", "DkmNativeInstructionAddress",
@@ -1095,6 +1116,8 @@ static void on_target_event(vr_session *s, const vr_event *ev) {
         return;
     }
     announce_target_changes(s);
+    s->has_fault = ev->reason == VR_STOP_SIGNAL;         // for Save Dump As
+    if (s->has_fault) s->last_fault = *ev;
     if (vr_thread_uuid(s, ev->tid, &thread) && main_thread_uuid(s, &thread))
         memset(&thread, 0, sizeof(thread));
     if (ub > 0) {
@@ -1354,6 +1377,7 @@ void vr_session_close(vr_session *s) {
     for (int i = 0; i < s->ndeferred; i++) msg_free(s->deferred[i]);
     s->ndeferred = 0;
     free_walks(s);
+    vr_dumps_release(s);
     vr_rsession_free(&s->rsess);
     vr_wsession_free(&s->wsess);
     s->target->on_event = NULL;

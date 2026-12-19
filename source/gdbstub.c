@@ -21,6 +21,14 @@
 #include "kern_rw_fast.h"
 #include "debug_state.h"
 #include "dbgcore.h"
+#include "dump.h"
+#include "modelf.h"
+#include "vsremote/stackwalk.h"
+#include <sys/stat.h>
+#include <time.h>
+#include <fcntl.h>
+#include <unistd.h>
+#include <errno.h>
 #include "gdbstub.h"
 
 static int gdb_handle_quit(int fd);
@@ -170,8 +178,8 @@ static int gdb_recv_byte(int fd, uint8_t *byte) {
 }
 
 // Frame "$payload#xx" and send it in one write (one TCP segment with NODELAY).
-static int gdb_send_packet(int fd, const char *payload) {
-    int len = (int)strlen(payload);
+// len bytes: binary payloads may hold NULs.
+static int gdb_send_packet_n(int fd, const char *payload, int len) {
     char *pkt = (char *)malloc((size_t)len + 4);
     if (!pkt) return -1;
 
@@ -188,6 +196,10 @@ static int gdb_send_packet(int fd, const char *payload) {
     int rc = gdb_send_raw(fd, pkt, len + 4);
     free(pkt);
     return rc;
+}
+
+static int gdb_send_packet(int fd, const char *payload) {
+    return gdb_send_packet_n(fd, payload, (int)strlen(payload));
 }
 
 static int gdb_send_ok(int fd) {
@@ -291,10 +303,12 @@ static int gdb_handle_qsProcessInfo(int fd) {
 
 // ---- qXfer objects: modules, exports, threads ----
 //
-// qXfer:libraries:read is GDB's standard <library-list>; each <library> also
-// carries attributes GDB ignores but other clients use: size, handle and the
-// .eh_frame_hdr location for unwinding.  qXfer:threads:read gives the
-// thread names.
+// qXfer:libraries:read is GDB's standard <library-list> of every module but
+// the first, which qXfer:exec-file:read names as the executable; GDB reads
+// both kinds through vFile as images built from memory (modelf.h).  Each
+// <library> also carries attributes GDB ignores but other clients use: size,
+// handle and the .eh_frame_hdr location for unwinding.  qXfer:threads:read
+// gives the thread names.
 
 
 struct gdb_strbuf {
@@ -356,7 +370,10 @@ static int gdb_build_libraries_xml(void) {
     int n = dbg_modules(dbg_pid(), &mods);
     if (n < 0) return -1;
     int rc = sb_append(sb, "<library-list>", 14);
-    for (int i = 0; i < n && rc == 0; i++) {
+    // The first module is the executable (qXfer:exec-file), not a library:
+    // GDB does not relocate an executable it attaches to, so it gets an
+    // image at the load addresses, and listing it here too would load it twice.
+    for (int i = 1; i < n && rc == 0; i++) {
         const struct dbg_module *m = &mods[i];
         rc = sb_append(sb, "<library name=\"", 15) || sb_append_xml(sb, m->path)
             || sb_printf(sb, "\" size=\"0x%llx\" handle=\"0x%llx\""
@@ -369,6 +386,23 @@ static int gdb_build_libraries_xml(void) {
     }
     free(mods);
     return rc ? -1 : sb_append(sb, "</library-list>", 15);
+}
+
+static struct gdb_strbuf gdb_exec_file;
+
+// The executable's path: the first module's.
+static int gdb_build_exec_file(void) {
+    struct gdb_strbuf *sb = &gdb_exec_file;
+    sb->len = 0;
+    struct dbg_module *mods;
+    int n = dbg_modules(dbg_pid(), &mods);
+    if (n <= 0) {
+        if (n == 0) free(mods);
+        return -1;
+    }
+    int rc = sb_puts(sb, mods[0].path);
+    free(mods);
+    return rc;
 }
 
 static struct gdb_strbuf gdb_threads_xml;
@@ -826,15 +860,484 @@ static int gdb_monitor_signals(int fd) {
     return gdb_monitor_reply(fd, out);
 }
 
+// "monitor dump [heap] [name]": a Windows minidump of the stopped process
+// (the one Visual Studio's Save Dump As writes) under gdb_dump_dir, to fetch
+// by FTP and open in Visual Studio or WinDbg.  Progress lines are sent as the
+// memory is read, so GDB does not time out waiting.
+const char *gdb_dump_dir = "/data/ps5-remote-debugger/dumps";
+
+static void gdb_dump_progress(void *ctx, uint64_t done, uint64_t total) {
+    if (total < (1u << 20)) return;                // under a MiB: nothing to show
+    int fd = *(int *)ctx;
+    char line[96], pkt[200];
+    int n = snprintf(line, sizeof(line), "  %llu of %llu MiB\n",
+                     (unsigned long long)(done >> 20), (unsigned long long)(total >> 20));
+    pkt[0] = 'O';
+    bin_to_hex((const uint8_t *)line, n, pkt + 1);
+    pkt[1 + 2 * n] = '\0';
+    int defer = gdb_out_defer;                     // now, not after the command
+    gdb_out_defer = 0;
+    gdb_send_packet(fd, pkt);
+    gdb_out_defer = defer;
+}
+
+// monitor dump / monitor core [heap] [name]: a minidump or an ELF core.
+static int gdb_monitor_dump(int fd, const char *args, int core) {
+    if (!gdb_attached()) return gdb_monitor_reply(fd, "Not attached.\n");
+    int heap = 0;
+    char name[96] = "";
+    while (*args == ' ') args++;
+    if (strncmp(args, "heap", 4) == 0 && (args[4] == ' ' || args[4] == '\0')) {
+        heap = 1;
+        args += 4;
+        while (*args == ' ') args++;
+    }
+    size_t k = 0;                                  // a file name: plain characters only
+    for (const char *c = args; *c && k + 5 < sizeof(name); c++)
+        if ((*c >= '0' && *c <= '9') || (*c >= 'A' && *c <= 'Z') || (*c >= 'a' && *c <= 'z')
+            || *c == '-' || *c == '_' || *c == '.') name[k++] = *c;
+    name[k] = '\0';
+    if (!k || name[0] == '.') {
+        char proc[32] = "process";
+        struct dbg_proc *procs = NULL;
+        int n = dbg_processes(&procs);
+        for (int i = 0; i < n; i++)
+            if (procs[i].pid == dbg_pid()) snprintf(proc, sizeof(proc), "%s", procs[i].name);
+        free(procs);
+        for (char *c = proc; *c; c++) if (*c == ' ' || *c == '/') *c = '_';
+        snprintf(name, sizeof(name), "%s-%d-%ld%s", proc, dbg_pid(), (long)time(NULL), heap ? "-heap" : "");
+    }
+    const char *ext = core ? ".core" : ".dmp";
+    if (!strstr(name, ext)) strncat(name, ext, sizeof(name) - strlen(name) - 1);
+    char path[256], msg[256];
+    mkdir(gdb_dump_dir, 0777);
+    snprintf(path, sizeof(path), "%s/%s", gdb_dump_dir, name);
+    // The crash the process is stopped on, if any.
+    struct dbg_dump_exc x, *exc = NULL;
+    const struct dbg_stop *st = &gdb_last_stop;
+    if (st->kind == DBG_STOPPED && st->reason == DBG_R_SIGNAL && st->sig != 2 && st->sig != 17) {
+        uint8_t r[DBG_REG_SIZE];
+        x.lwp = st->lwp;
+        x.sig = st->sig;
+        x.si_code = st->si_code;
+        x.fault_addr = st->si_addr;
+        x.ip = dbg_get_regs(st->lwp, r) == 0 ? *(uint64_t *)(r + DBG_REG_RIP) : st->addr;
+        exc = &x;
+    }
+    char head[320];
+    snprintf(head, sizeof(head), "Writing %s%s...\n", path, heap ? " (with heap)" : "");
+    {
+        char pkt[700];
+        int n = (int)strlen(head);
+        pkt[0] = 'O';
+        bin_to_hex((const uint8_t *)head, n, pkt + 1);
+        pkt[1 + 2 * n] = '\0';
+        int defer = gdb_out_defer;
+        gdb_out_defer = 0;
+        gdb_send_packet(fd, pkt);
+        gdb_out_defer = defer;
+    }
+    int lwp = exc ? exc->lwp : gdb_target_lwp();
+    int rc = core ? dbg_write_core(path, heap, DBG_DUMP_DEFAULT_CAP, lwp, exc, gdb_dump_progress, &fd,
+                                   msg, sizeof(msg))
+                  : dbg_write_minidump(path, heap, DBG_DUMP_DEFAULT_CAP, lwp, exc, gdb_dump_progress, &fd,
+                                       msg, sizeof(msg));
+    char out[1400];
+    if (rc != 0) snprintf(out, sizeof(out), "Dump failed: %s\n", msg);
+    else snprintf(out, sizeof(out), "Wrote %s: %s.\nCopy it here with: remote get %s %s\n%s", path, msg,
+                  path, name, core ? "then open it with: gdb -c <file>\n"
+                                   : "It opens in Visual Studio or WinDbg.\n");
+    return gdb_monitor_reply(fd, out);
+}
+
+
+// ---- vFile: GDB's host I/O ----
+//
+// Two kinds of files, read-only:
+//   - the debugged process's modules, by their paths: ELF images built from
+//     its memory (modelf.h), so GDB gets function names and unwind tables;
+//     the first module, the executable, at its load addresses;
+//   - dumps, plain names directly in gdb_dump_dir ("remote get", "remote
+//     delete").
+// Anything else is ENOENT.  Errors carry GDB's File-I/O errno values.
+
+#define GDB_VFILE_MAX 256                          // GDB keeps every library open
+#define GDB_NIDS_PATH "/data/ps5-remote-debugger/nids.csv"
+struct gdb_vfile {
+    int used;
+    int fd;                                        // a dump: host fd
+    struct modelf *img;                            // a module: its image
+    uint32_t mtime;                                // the image's stat time (below)
+    char *path;                                    // the module's path
+};
+static struct gdb_vfile gdb_vfiles[GDB_VFILE_MAX];
+
+// Function names for the images: the exports (stackwalk.c, as the VS server
+// names them), NIDs through the database when there is one.  Per attach.
+static sw_ctx gdb_sw;
+static sw_module *gdb_swmods;
+static struct dbg_module *gdb_dmods;
+static int gdb_sw_pid, gdb_sw_ready, gdb_sw_names_tried;
+static void *gdb_vm_map;                           // the memory map read with the module list
+static int gdb_vm_map_n;
+
+static int gdb_read_target(void *ctx, uint64_t addr, void *buf, size_t n) {
+    (void)ctx;
+    return dbg_read_mem(addr, buf, n) == n ? 0 : -1;
+}
+
+static int gdb_sw_exports(void *ctx, uint64_t handle, sw_export **out) {
+    (void)ctx;
+    struct dbg_export *e;
+    *out = NULL;
+    int n = dbg_exports(dbg_pid(), handle, &e);
+    if (n < 0) return -1;
+    sw_export *x = (sw_export *)malloc((size_t)(n ? n : 1) * sizeof(sw_export));
+    if (!x) { free(e); return -1; }
+    for (int i = 0; i < n; i++) {
+        memcpy(x[i].nid, e[i].nid, sizeof(x[i].nid));
+        x[i].value = e[i].value;
+        x[i].size = e[i].size;
+    }
+    free(e);
+    *out = x;
+    return n;
+}
+
+static void gdb_sw_reset(void) {
+    if (gdb_sw_ready) sw_free(&gdb_sw);
+    free(gdb_swmods);
+    free(gdb_dmods);
+    free(gdb_vm_map);
+    gdb_swmods = NULL;
+    gdb_dmods = NULL;
+    gdb_vm_map = NULL;
+    gdb_vm_map_n = 0;
+    gdb_sw_pid = gdb_sw_ready = gdb_sw_names_tried = 0;
+}
+
+// The current module list (refreshed on every open: modules come and go).
+static int gdb_sw_refresh(void) {
+    if (gdb_sw_pid != dbg_pid()) gdb_sw_reset();
+    if (!gdb_sw_ready) {
+        sw_init(&gdb_sw);
+        gdb_sw.read = gdb_read_target;
+        gdb_sw.exports = gdb_sw_exports;
+        gdb_sw_ready = 1;
+        gdb_sw_pid = dbg_pid();
+    }
+    struct dbg_module *dm;
+    int n = dbg_modules(dbg_pid(), &dm);
+    if (n < 0) return -1;
+    sw_module *sm = (sw_module *)calloc((size_t)(n ? n : 1), sizeof(sw_module));
+    if (!sm) { free(dm); return -1; }
+    for (int i = 0; i < n; i++) {
+        sm[i].base = dm[i].base;
+        sm[i].size = dm[i].size;
+        sm[i].eh_frame_hdr = dm[i].eh_frame_hdr;
+        sm[i].handle = dm[i].handle;
+        const char *b = strrchr(dm[i].path, '/');
+        sm[i].name = b ? b + 1 : dm[i].path;
+    }
+    free(gdb_swmods);
+    free(gdb_dmods);
+    gdb_swmods = sm;
+    gdb_dmods = dm;
+    gdb_sw.mods = sm;
+    gdb_sw.nmods = n;
+    free(gdb_vm_map);
+    gdb_vm_map = NULL;
+    gdb_vm_map_n = 0;
+    if (sys_proc_vm_map((uint32_t)dbg_pid(), &gdb_vm_map, &gdb_vm_map_n) != 0) { gdb_vm_map = NULL; gdb_vm_map_n = 0; }
+    if (!gdb_sw_names_tried) {                     // once per attach: every module's exports, then the csv
+        gdb_sw_names_tried = 1;
+        if (sw_names_needed(&gdb_sw) > 0) sw_names_load(&gdb_sw, GDB_NIDS_PATH);
+    }
+    return n;
+}
+
+struct gdb_exports_ctx { const sw_module *m; };
+
+static int gdb_module_exports(void *ctx, modelf_sym_fn fn, void *fn_ctx) {
+    struct gdb_exports_ctx *c = (struct gdb_exports_ctx *)ctx;
+    return sw_module_exports(&gdb_sw, c->m, fn, fn_ctx);
+}
+
+// While an image is built, small reads (the wrapper checks, one per small
+// function, in address order) come from 64 KiB windows of the code instead
+// of one target read each: the executable of a game has tens of thousands of
+// small functions, and GDB gives up on a vFile:open reply after 2 s.
+#define GDB_CODE_WINDOW 0x10000
+static uint8_t *gdb_code_win;
+static uint64_t gdb_code_win_addr, gdb_code_win_len;
+
+static int gdb_read_windowed(void *ctx, uint64_t addr, void *buf, size_t n) {
+    if (n <= 64 && gdb_code_win) {
+        if (!(addr >= gdb_code_win_addr && addr + n <= gdb_code_win_addr + gdb_code_win_len)) {
+            gdb_code_win_addr = addr & ~0xFFFull;
+            gdb_code_win_len = dbg_read_mem(gdb_code_win_addr, gdb_code_win, GDB_CODE_WINDOW);
+        }
+        if (addr >= gdb_code_win_addr && addr + n <= gdb_code_win_addr + gdb_code_win_len) {
+            memcpy(buf, gdb_code_win + (addr - gdb_code_win_addr), n);
+            return 0;
+        }
+    }
+    return gdb_read_target(ctx, addr, buf, n);
+}
+
+static int gdb_small_name(void *ctx, uint64_t addr, char *out, size_t max) {
+    (void)ctx;
+    return sw_syscall_wrapper(&gdb_sw, addr, out, max);
+}
+
+// An image's stat time: the same for the same process and load address,
+// else different.  GDB reuses a cached file of the same name, size and time,
+// and on a new attach rereads the executable only if its time changed (a
+// relaunched game's executable is the same path at a new address).
+static uint32_t gdb_image_mtime(uint64_t base) {
+    return 0x40000000u | (((uint32_t)dbg_pid() * 2654435761u) ^ (uint32_t)(base >> 12));
+}
+
+// The image of the module at path, or NULL (errno-style code in *e).
+static struct modelf *gdb_module_image(const char *path, int *e, uint32_t *mtime) {
+    *e = 2;
+    if (!gdb_attached()) return NULL;
+    // The lists read for this process serve while they name the path (GDB
+    // opens every module in a row); one that is new gets them read again.
+    int n = gdb_sw_ready && gdb_sw_pid == dbg_pid() ? gdb_sw.nmods : -1, found = 0;
+    for (int i = 0; i < n && !found; i++) found = !strcmp(gdb_dmods[i].path, path);
+    if (!found) n = gdb_sw_refresh();
+    for (int i = 0; i < n; i++) {
+        if (strcmp(gdb_dmods[i].path, path) != 0) continue;
+        const struct dbg_module *m = &gdb_dmods[i];
+        // The executable range, from the memory map.
+        uint64_t lo = 0, hi = 0;
+        const struct proc_vm_map_entry *v = (const struct proc_vm_map_entry *)gdb_vm_map;
+        for (int k = 0; k < gdb_vm_map_n; k++)
+            if ((v[k].prot & 4) && v[k].start >= m->base && v[k].end <= m->base + m->size) {
+                if (!lo || v[k].start < lo) lo = v[k].start;
+                if (v[k].end > hi) hi = v[k].end;
+            }
+        struct gdb_exports_ctx ec = {&gdb_swmods[i]};
+        // System call wrappers are libkernel's (libkernel.sprx,
+        // libkernel_sys.sprx...): only there are small functions checked,
+        // which reads their code.
+        int kernel_lib = !strncmp(gdb_swmods[i].name, "libkernel", 9);
+        struct modelf_src src = {m->base, m->size, m->eh_frame_hdr, lo, hi, i == 0,
+                                 gdb_read_target, NULL, gdb_module_exports, &ec,
+                                 kernel_lib ? gdb_small_name : NULL};
+        struct modelf *img = (struct modelf *)calloc(1, sizeof(*img));
+        char why[96];
+        *e = 9999;
+        if (!img) return NULL;
+        gdb_code_win = (uint8_t *)malloc(GDB_CODE_WINDOW);
+        gdb_code_win_len = 0;
+        gdb_sw.read = gdb_read_windowed;
+        int rc = modelf_build(&src, img, why, sizeof(why));
+        gdb_sw.read = gdb_read_target;
+        free(gdb_code_win);
+        gdb_code_win = NULL;
+        if (rc != 0) { free(img); return NULL; }
+        *mtime = gdb_image_mtime(m->base);
+        return img;
+    }
+    return NULL;
+}
+
+static void gdb_vfile_release(struct gdb_vfile *v) {
+    free(v->path);
+    if (v->img) { modelf_free(v->img); free(v->img); }
+    else if (v->used) close(v->fd);
+    memset(v, 0, sizeof(*v));
+}
+
+static void gdb_vfile_close_all(void) {
+    for (int i = 0; i < GDB_VFILE_MAX; i++)
+        if (gdb_vfiles[i].used) gdb_vfile_release(&gdb_vfiles[i]);
+    gdb_sw_reset();
+}
+
+static int gdb_vfile_errno(int e) {
+    switch (e) {
+    case ENOENT: return 2;
+    case EBADF: return 9;
+    case EACCES: return 13;
+    case EINVAL: return 22;
+    case EMFILE: return 24;
+    case ENOSPC: return 28;
+    case ENAMETOOLONG: return 91;
+    default: return 9999;                          // EUNKNOWN
+    }
+}
+
+static int gdb_vfile_fail(int fd, int gdb_errno) {
+    char r[32];
+    snprintf(r, sizeof(r), "F-1,%x", gdb_errno);
+    return gdb_send_packet(fd, r);
+}
+
+// A hex-encoded path into path (0), or -1.
+static int gdb_vfile_decode(const char *hex, size_t hexlen, char *path, size_t pathlen) {
+    char tmp[600];
+    if (hexlen % 2 || hexlen >= sizeof(tmp) || hexlen / 2 >= pathlen) return -1;
+    memcpy(tmp, hex, hexlen);
+    tmp[hexlen] = '\0';
+    int n = hex_to_bin(tmp, (uint8_t *)path, (int)pathlen - 1);
+    if (n <= 0) return -1;
+    path[n] = '\0';
+    return strlen(path) == (size_t)n ? 0 : -1;
+}
+
+// Whether path names a file directly in gdb_dump_dir.
+static int gdb_vfile_is_dump(const char *path) {
+    size_t dl = strlen(gdb_dump_dir);
+    if (strncmp(path, gdb_dump_dir, dl) != 0 || path[dl] != '/') return 0;
+    const char *name = path + dl + 1;
+    return *name && name[0] != '.' && !strchr(name, '/');
+}
+
+// GDB's struct stat for a regular read-only file (big endian): dev, ino,
+// mode, nlink, uid, gid, rdev (4 bytes each), size, blksize, blocks (8),
+// atime, mtime, ctime (4).
+static int gdb_vfile_send_stat(int fd, uint64_t size, uint32_t mtime) {
+    uint8_t st[64];
+    memset(st, 0, sizeof(st));
+    st[8] = 0x00; st[9] = 0x00; st[10] = 0x81; st[11] = 0x24;   // st_mode 0100444
+    st[15] = 1;                                                   // st_nlink
+    for (int i = 0; i < 8; i++) st[28 + i] = (uint8_t)(size >> (56 - 8 * i));   // st_size
+    st[42] = 0x10;                                                // st_blksize 4096
+    for (int k = 52; k < 64; k += 4)                              // atime, mtime, ctime
+        for (int i = 0; i < 4; i++) st[k + i] = (uint8_t)(mtime >> (24 - 8 * i));
+    char out[8 + 2 * sizeof(st)];
+    int pos = snprintf(out, 8, "F%zx;", sizeof(st));
+    for (size_t i = 0; i < sizeof(st); i++) {
+        char c = (char)st[i];
+        if (c == '$' || c == '#' || c == '}' || c == '*') { out[pos++] = '}'; c ^= 0x20; }
+        out[pos++] = c;
+    }
+    return gdb_send_packet_n(fd, out, pos);
+}
+
+static int gdb_handle_vFile(int fd, const char *p) {
+    if (strncmp(p, "setfs:", 6) == 0) return gdb_send_packet(fd, "F0");
+    if (strncmp(p, "open:", 5) == 0) {
+        // open:<path hex>,<flags>,<mode>
+        const char *comma = strchr(p + 5, ',');
+        char path[300];
+        if (!comma || gdb_vfile_decode(p + 5, (size_t)(comma - (p + 5)), path, sizeof(path)) != 0)
+            return gdb_vfile_fail(fd, 2);
+        if (hex_to_u64(comma + 1) != 0) return gdb_vfile_fail(fd, 13);   // read-only
+        int slot = -1;
+        for (int i = 0; i < GDB_VFILE_MAX && slot < 0; i++) if (!gdb_vfiles[i].used) slot = i;
+        if (slot < 0) return gdb_vfile_fail(fd, 24);
+        struct gdb_vfile *v = &gdb_vfiles[slot];
+        if (gdb_vfile_is_dump(path)) {
+            int h = open(path, O_RDONLY);
+            if (h < 0) return gdb_vfile_fail(fd, gdb_vfile_errno(errno));
+            v->fd = h;
+        } else {
+            int e;
+            v->img = gdb_module_image(path, &e, &v->mtime);
+            if (!v->img) return gdb_vfile_fail(fd, e);
+            v->path = strdup(path);
+        }
+        v->used = 1;
+        char r[16];
+        snprintf(r, sizeof(r), "F%x", slot);
+        return gdb_send_packet(fd, r);
+    }
+    if (strncmp(p, "pread:", 6) == 0) {
+        // pread:<fd>,<count>,<offset>  ->  F<n>;<binary, escaped>
+        const char *c1 = strchr(p + 6, ','), *c2 = c1 ? strchr(c1 + 1, ',') : NULL;
+        if (!c2) return gdb_send_error(fd, 1);
+        uint64_t slot = hex_to_u64(p + 6), count = hex_to_u64(c1 + 1), offset = hex_to_u64(c2 + 1);
+        if (slot >= GDB_VFILE_MAX || !gdb_vfiles[slot].used) return gdb_vfile_fail(fd, 9);
+        struct gdb_vfile *v = &gdb_vfiles[slot];
+        if (count > GDB_BUF_SIZE / 2 - 64) count = GDB_BUF_SIZE / 2 - 64;
+        uint8_t *data = (uint8_t *)malloc((size_t)count + 1);
+        char *out = (char *)malloc((size_t)count * 2 + 32);
+        if (!data || !out) { free(data); free(out); return gdb_vfile_fail(fd, 9999); }
+        long n;
+        int err = 0;
+        if (v->img) {
+            n = modelf_read(v->img, offset, data, (size_t)count);
+            if (n < 0) err = 9999;                 // EUNKNOWN: target memory unreadable
+        } else {
+            n = lseek(v->fd, (off_t)offset, SEEK_SET) < 0 ? -1 : (long)read(v->fd, data, (size_t)count);
+            if (n < 0) err = gdb_vfile_errno(errno);
+        }
+        int rc;
+        if (n < 0) {
+            rc = gdb_vfile_fail(fd, err);
+        } else {
+            int pos = snprintf(out, 32, "F%lx;", n);
+            for (long i = 0; i < n; i++) {
+                char c = (char)data[i];
+                if (c == '$' || c == '#' || c == '}' || c == '*') {
+                    out[pos++] = '}';
+                    c ^= 0x20;
+                }
+                out[pos++] = c;
+            }
+            rc = gdb_send_packet_n(fd, out, pos);
+        }
+        free(data);
+        free(out);
+        return rc;
+    }
+    if (strncmp(p, "fstat:", 6) == 0) {
+        uint64_t slot = hex_to_u64(p + 6);
+        if (slot >= GDB_VFILE_MAX || !gdb_vfiles[slot].used) return gdb_vfile_fail(fd, 9);
+        struct gdb_vfile *v = &gdb_vfiles[slot];
+        if (v->img) {
+            // The time of what is at that path now, as for a file replaced
+            // on disk: GDB checks a file it keeps open this way.
+            // The list of this attach serves (a module keeps its address);
+            // another process's needs a fresh one.
+            uint32_t now = v->mtime;
+            int n = 0;
+            if (gdb_attached() && v->path)
+                n = gdb_sw_ready && gdb_sw_pid == dbg_pid() ? gdb_sw.nmods : gdb_sw_refresh();
+            for (int i = 0; i < n; i++)
+                if (!strcmp(gdb_dmods[i].path, v->path)) now = gdb_image_mtime(gdb_dmods[i].base);
+            return gdb_vfile_send_stat(fd, v->img->size, now);
+        }
+        struct stat st;
+        if (fstat(v->fd, &st) != 0) return gdb_vfile_fail(fd, gdb_vfile_errno(errno));
+        return gdb_vfile_send_stat(fd, (uint64_t)st.st_size, (uint32_t)st.st_mtime);
+    }
+    if (strncmp(p, "close:", 6) == 0) {
+        uint64_t slot = hex_to_u64(p + 6);
+        if (slot >= GDB_VFILE_MAX || !gdb_vfiles[slot].used) return gdb_vfile_fail(fd, 9);
+        gdb_vfile_release(&gdb_vfiles[slot]);
+        return gdb_send_packet(fd, "F0");
+    }
+    if (strncmp(p, "unlink:", 7) == 0) {
+        char path[300];
+        if (gdb_vfile_decode(p + 7, strlen(p + 7), path, sizeof(path)) != 0 || !gdb_vfile_is_dump(path))
+            return gdb_vfile_fail(fd, 2);
+        if (unlink(path) != 0) return gdb_vfile_fail(fd, gdb_vfile_errno(errno));
+        return gdb_send_packet(fd, "F0");
+    }
+    return gdb_send_empty(fd);                     // pwrite, readlink, ...: not supported
+}
+
 static int gdb_handle_qRcmd(int fd, const char *hexcmd) {
     char cmd[128];
     int n = hex_to_bin(hexcmd, (uint8_t *)cmd, (int)sizeof(cmd) - 1);
     if (n < 0) return gdb_send_error(fd, 1);
     cmd[n] = '\0';
     if (strcmp(cmd, "signals") == 0) return gdb_monitor_signals(fd);
+    if (strcmp(cmd, "dump") == 0 || strncmp(cmd, "dump ", 5) == 0) return gdb_monitor_dump(fd, cmd + 4, 0);
+    if (strcmp(cmd, "core") == 0 || strncmp(cmd, "core ", 5) == 0) return gdb_monitor_dump(fd, cmd + 4, 1);
     if (strcmp(cmd, "help") == 0)
-        return gdb_monitor_reply(fd, "monitor signals  how each crash signal of the current thread"
-                                     " would be handled (the program's handler, or a crash)\n");
+        return gdb_monitor_reply(fd, "monitor signals              how each crash signal of the current thread"
+                                     " would be handled (the program's handler, or a crash)\n"
+                                     "monitor dump [heap] [name]   write a Windows minidump of the stopped process"
+                                     " on the PS5 (" "/data/ps5-remote-debugger/dumps), with its memory if heap\n"
+                                     "monitor core [heap] [name]   the same as an ELF core for gdb -c\n"
+                                     "remote get <path> <file>     copy a dump from the PS5 (dumps folder only)\n"
+                                     "remote delete <path>         delete one\n");
     return gdb_monitor_reply(fd, "Unknown monitor command; try \"monitor help\".\n");
 }
 
@@ -1133,6 +1636,7 @@ static int gdb_handle_qSupported(int fd, const char *payload) {
         "hwbreak+;"
         "qXfer:features:read+;"
         "qXfer:libraries:read+;"
+        "qXfer:exec-file:read+;"
         "qXfer:threads:read+;"
         "vContSupported+;"
         "multiprocess-;"
@@ -1303,6 +1807,11 @@ static int gdb_dispatch(int fd, char *pkt, int len) {
                 return gdb_attached() ? gdb_serve_xfer(fd, pkt + 22, &gdb_libraries_xml,
                                                      gdb_build_libraries_xml)
                                     : gdb_send_error(fd, 1);
+            if (strncmp(pkt, "qXfer:exec-file:read:", 21) == 0) {
+                const char *colon = strchr(pkt + 21, ':');   // annex (the pid) ends at ':'
+                return gdb_attached() && colon ? gdb_serve_xfer(fd, colon + 1, &gdb_exec_file, gdb_build_exec_file)
+                                               : gdb_send_error(fd, 1);
+            }
             if (strncmp(pkt, "qXfer:threads:read::", 20) == 0)
                 return gdb_attached() ? gdb_serve_xfer(fd, pkt + 20, &gdb_threads_xml,
                                                      gdb_build_threads_xml)
@@ -1324,6 +1833,8 @@ static int gdb_dispatch(int fd, char *pkt, int len) {
                 return gdb_handle_vCont(fd, pkt + 5);
             if (strncmp(pkt, "vMustReplyEmpty", 15) == 0)
                 return gdb_send_empty(fd);
+            if (strncmp(pkt, "vFile:", 6) == 0)
+                return gdb_handle_vFile(fd, pkt + 6);
             return gdb_send_empty(fd);
 
         default:
@@ -1440,8 +1951,10 @@ static void gdb_handle_connection(int fd) {
     gdb_proc_count = gdb_proc_iter = 0;
     free(gdb_libraries_xml.buf);
     free(gdb_threads_xml.buf);
+    free(gdb_exec_file.buf);
     memset(&gdb_libraries_xml, 0, sizeof(gdb_libraries_xml));
     memset(&gdb_threads_xml, 0, sizeof(gdb_threads_xml));
+    memset(&gdb_exec_file, 0, sizeof(gdb_exec_file));
 }
 
 // ---- server thread ----
@@ -1497,6 +2010,7 @@ void *gdbstub_server_thread(void *arg) {
             // Either way the connection ends and its session is detached.
             net_set_debug_conn_options(fd, 10);
             gdb_handle_connection(fd);
+            gdb_vfile_close_all();
             sceNetSocketClose(fd);
         }
         sceNetSocketClose(srv);

@@ -351,6 +351,15 @@ static vr_node *leaf_uuid(vr_arena *a, const char *name, const vr_uuid *u) {
     return n;
 }
 
+static vr_node *leaf_str(vr_arena *a, const char *name, const char *v) {
+    vr_node *n = mk(a, name);
+    size_t len = strlen(v);
+    uint8_t *b = (uint8_t *)vr_arena_alloc(a, len + 1);
+    memcpy(b, v, len + 1);
+    n->value.kind = VR_V_STR; n->value.data = b; n->value.len = len;
+    return n;
+}
+
 static vr_node *leaf_int(vr_arena *a, const char *name, int64_t v) {
     vr_node *n = mk(a, name);
     n->value.kind = VR_V_INT; n->value.i = v;
@@ -1051,6 +1060,91 @@ static vr_node *cond_query(vr_arena *a, uint64_t value) {
     return q;
 }
 
+// Save Dump As: WriteDump, then VS reads the file back through a transfer
+// stream (ReadFirst, ReadNext until TotalFileSize) and deletes it.  Files that
+// are not dumps of ours are refused.
+static int check_dump(void) {
+    fake_target ft;
+    fake_target_init(&ft);
+    mem_io m = {NULL, 0, 0, NULL, 0, 0};
+    vr_io io = {&m, mem_recv, mem_send, NULL};
+    vr_session *s = (vr_session *)calloc(1, sizeof(vr_session));
+    vr_session_init(s, &io, &ft.base, 1);
+    s->attached = 1;
+    ft.base.ops->process(&ft.base, 58, &s->proc);
+    vr_random_bytes(s->threads[0].id.b, 16);
+    s->threads[0].tid = 100001;
+    s->nthreads = 1;
+    vr_dump_dir = "/tmp/ps5rdbg_dumps";
+    vr_log_quiet = 1;
+    vr_arena a = {0};
+    vr_msg msg;
+    memset(&msg, 0, sizeof(msg));
+    msg.arena.limit = VR_MAX_MSG_ARENA;
+    const char *vs_path = "%TEMP%\\DebuggerTempDump{E31D36B2-52E3-4271-AE1A-632E833F47FA}.dmp";
+
+    vr_node *op = mk(&a, "IDkmDumpWriter_WriteDump");
+    add(op, leaf_int(&a, "DumpType", 1));
+    add(op, leaf_str(&a, "Path", vs_path));
+    vr_node *tt = add(op, mk(&a, "TargetThread"));
+    add(tt, leaf_uuid(&a, "UniqueId", &s->threads[0].id));
+    s->has_fault = 1;
+    s->last_fault.sig = 11;
+    vr_result r = h_write_dump(s, op, &msg);
+    int ok_write = r.status == VR_S_OK && ft.dump_heap == 1 && ft.dump_exc == 11 && s->dumps[0].used
+                   && !strcmp(s->dumps[0].local, "/tmp/ps5rdbg_dumps/DebuggerTempDump{E31D36B2-52E3-4271-AE1A-632E833F47FA}.dmp");
+
+    // The stream VS opens on it (a header NewObject), then the reads.
+    vr_uuid sid;
+    vr_random_bytes(sid.b, 16);
+    vr_node *so = mk(&a, "DkmFileTransferStream");
+    add(so, leaf_uuid(&a, "UniqueId", &sid));
+    add(so, leaf_str(&a, "RemoteFilePath", vs_path));
+    register_transfer(s, so, &sid);
+    size_t total = 0;
+    uint64_t announced = 0;
+    int ok_read = 1;
+    for (int k = 0; k < 10; k++) {
+        op = mk(&a, k ? "IDkmMonitorDeploymentAgent_ReadNext" : "IDkmMonitorDeploymentAgent_ReadFirst");
+        add(op, leaf_uuid(&a, "FileTransferStream", &sid));
+        if (!k) add(op, leaf_int(&a, "BufferSize", 262144));
+        r = k ? h_read_next(s, op, &msg) : h_read_first(s, op, &msg);
+        if (r.kind != VR_RES_OUT) { ok_read = 0; break; }
+        chunk_ctx *c = (chunk_ctx *)r.ctx;
+        if (!k) announced = c->size;
+        for (size_t b = 0; b < c->n; b += 101) ok_read &= c->data[b] == (uint8_t)(((total + b) * 13 + 1) & 0xFF);
+        ok_read &= c->n == 262144 || total + c->n == 600000;
+        total += c->n;
+        if (total >= announced) break;
+    }
+    ok_read = ok_read && announced == 600000 && total == 600000;
+
+    op = mk(&a, "IDkmMonitorDeploymentAgent_DeleteFile");
+    add(op, leaf_str(&a, "RemoteFilePath", vs_path));
+    r = h_delete_file(s, op, &msg);
+    struct stat st;
+    int ok_delete = r.status == VR_S_OK && !s->dumps[0].used && stat("/tmp/ps5rdbg_dumps/DebuggerTempDump{E31D36B2-52E3-4271-AE1A-632E833F47FA}.dmp", &st) != 0;
+    op = mk(&a, "IDkmMonitorDeploymentAgent_DeleteFile");          // not ours: refused, untouched
+    add(op, leaf_str(&a, "RemoteFilePath", "C:\\Windows\\win.ini"));
+    ok_delete = ok_delete && h_delete_file(s, op, &msg).status == VR_E_NOTIMPL;
+    op = mk(&a, "IDkmDumpWriter_WriteDump");                        // a path cannot leave the dump directory
+    add(op, leaf_int(&a, "DumpType", 0));
+    add(op, leaf_str(&a, "Path", "../../etc/x.dmp"));
+    r = h_write_dump(s, op, &msg);
+    int ok_path = r.status == VR_S_OK && !strncmp(s->dumps[0].local, "/tmp/ps5rdbg_dumps/", 19)
+                  && !strstr(s->dumps[0].local + 19, "/");
+    vr_dumps_release(s);
+    ok_path = ok_path && stat(s->dumps[0].local, &st) != 0;
+    vr_arena_free(&a);
+    vr_arena_free(&msg.arena);
+    vr_log_quiet = 0;
+    printf("[7] save dump: write %d, read back %d (%zu bytes), delete %d, path kept in the dump directory %d\n",
+           ok_write, ok_read, total, ok_delete, ok_path);
+    vr_session_close(s);
+    free(m.out); free(s);
+    return ok_write && ok_read && ok_delete && ok_path;
+}
+
 static int check_conditions(void) {
     fake_target ft;
     fake_target_init(&ft);
@@ -1340,6 +1434,7 @@ int main(int argc, char **argv) {
     ok &= check_synthetic_session();
     ok &= check_module_changes();
     ok &= check_conditions();
+    ok &= check_dump();
     shape_free(g_real_shapes);
     printf(ok ? "PASS\n" : "FAIL\n");
     return !ok;

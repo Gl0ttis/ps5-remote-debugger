@@ -412,6 +412,7 @@ int sys_proc_vm_map(uint32_t pid, void **out_maps, int *out_count) {
     struct proc_vm_map_entry *e = (struct proc_vm_map_entry *)calloc(1, sizeof(*e));
     if (!e) return 1;
     snprintf(e->name, sizeof(e->name), "executable");
+    e->prot = 3;
     e->start = fk.mem_unmapped ? FK_MEM_BASE + 0x100000 : FK_MEM_BASE;
     e->end = e->start + FK_MEM_SIZE;
     *out_maps = e;
@@ -527,3 +528,5 @@ int sceNetSend(int fd, const void *buf, size_t len, int flags) {
     if (fk.eintr_send > 0) { fk.eintr_send--; errno = EINTR; return -1; }
     return (int)send(fd, buf, len, flags | MSG_NOSIGNAL);
 }
+
+uint32_t kernel_get_fw_version(void) { return 0x13200000; }

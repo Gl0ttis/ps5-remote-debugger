@@ -58,11 +58,11 @@ static void check(const char *what, int ok, const char *got) {
 // be handled, including ones that are negative as an int.
 static void test_syscall_numbers(void) {
     static const struct { uint32_t num; const char *want; } cases[] = {
-        { 20,          "syscall:getpid+0xa" },     // in FreeBSD's table
-        { 0xFFFF,      "syscall:65535+0xa" },      // past the table
-        { 0x7FFFFFFF,  "syscall:2147483647+0xa" },
-        { 0x80000000u, "syscall:2147483648+0xa" }, // negative as an int
-        { 0xFFFFFFFFu, "syscall:4294967295+0xa" },
+        { 20,          "syscall.getpid+0xa" },     // in FreeBSD's table
+        { 0xFFFF,      "syscall.65535+0xa" },      // past the table
+        { 0x7FFFFFFF,  "syscall.2147483647+0xa" },
+        { 0x80000000u, "syscall.2147483648+0xa" }, // negative as an int
+        { 0xFFFFFFFFu, "syscall.4294967295+0xa" },
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         memset(g_mem, 0xCC, sizeof(g_mem));

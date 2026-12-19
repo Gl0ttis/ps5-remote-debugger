@@ -26,6 +26,9 @@ void elev_restore     (struct elev_state *st);
 int  proc_read_mem_status(uint32_t pid, uint64_t addr, uint64_t len, void *buf);
 int  proc_write_mem(uint32_t pid, uint64_t addr, uint64_t len, const void *buf);
 
+// proc_vm_map_entry.prot: 1 read, 2 write, 4 execute, and PROC_VM_DIRECT for
+// direct (GPU-accessible) memory.
+#define PROC_VM_DIRECT 0x100
 struct proc_vm_map_entry {
     char     name[32];
     uint64_t start;

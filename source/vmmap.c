@@ -79,9 +79,11 @@ int sys_proc_vm_map(uint32_t pid, void **out_maps, int *out_count) {
         *(uint64_t *)(out_p + 0x28) = *(uint64_t *)(entry_buf + 0x28);
         *(uint64_t *)(out_p + 0x30) = *(uint64_t *)(entry_buf + 0x58);
 
-        uint8_t prot_byte = entry_buf[0x64] & 0x0F;
+        uint8_t raw_prot = entry_buf[0x64];
+        uint8_t prot_byte = raw_prot & 0x0F;
         if (prot_byte == 4) prot_byte = 5;
-        *(uint16_t *)(out_p + 0x38) = (uint16_t)prot_byte;
+        // The high bits (GPU read/write and more) mark direct memory.
+        *(uint16_t *)(out_p + 0x38) = (uint16_t)(prot_byte | ((raw_prot & 0xF0) ? PROC_VM_DIRECT : 0));
 
         memcpy(out_p, entry_buf + 0x142 + (uintptr_t)vmmap_name_adj, 0x20);
 

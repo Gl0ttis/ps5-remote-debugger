@@ -12,6 +12,7 @@
 // it crashes at the next hit.
 
 #include "../source/dbgcore.c"
+#include "../source/dump.c"
 #include "fake_kernel.h"
 
 
@@ -379,6 +380,146 @@ static void t_fpu_write(void) {
     rc = dbg_set_fpu(l->id, &f);
     check(rc == 0 && fk.n_setfp == 1 && l->xsave[0xA0 + 32] == 0x33, "fpu: without XSTATE, PT_SETFPREGS");
     fk.no_xstate = 0;
+    dbg_detach();
+}
+
+// ---- minidumps ----
+
+static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
+static uint64_t rd64(const uint8_t *p) { return rd32(p) | (uint64_t)rd32(p + 4) << 32; }
+
+// The file's stream of a type: its offset, or 0.
+static uint32_t md_stream(const uint8_t *d, size_t n, uint32_t type, uint32_t *size) {
+    uint32_t count = rd32(d + 8), dir = rd32(d + 12);
+    for (uint32_t i = 0; i < count && dir + 12 * (i + 1) <= n; i++)
+        if (rd32(d + dir + 12 * i) == type) { *size = rd32(d + dir + 12 * i + 4); return rd32(d + dir + 12 * i + 8); }
+    return 0;
+}
+
+static void t_minidump(void) {
+    attach();
+    for (int i = 0; i < 3; i++) {                     // stacks inside the fake memory
+        uint64_t sp = FK_MEM_BASE + 0x1000 + 0x200 * (uint64_t)i;
+        memcpy(fk.lwp[i].regs + 0xA0, &sp, 8);
+    }
+    for (int i = 0; i < FK_MEM_SIZE; i++) fk.mem[i] = (uint8_t)(i * 7);
+    const char *path = "/tmp/ps5rdbg_test.dmp";
+    char err[256];
+    struct dbg_dump_exc x = {101, 11, 1, FK_MEM_BASE + 0x110, 0};
+    int rc = dbg_write_minidump(path, 0, DBG_DUMP_DEFAULT_CAP, 101, &x, NULL, NULL, err, sizeof(err));
+    FILE *f = fopen(path, "rb");
+    static uint8_t d[1 << 16];
+    size_t n = f ? fread(d, 1, sizeof(d), f) : 0;
+    if (f) fclose(f);
+    check(rc == 0 && n > 32 && rd32(d) == 0x504D444D && rd32(d + 8) == 8, "minidump: written, MDMP header, 8 streams");
+    uint32_t sz = 0, at = md_stream(d, n, 3, &sz);
+    int threads_ok = at && rd32(d + at) == 3 && rd32(d + at + 4) == 101;          // focus thread first
+    uint32_t ctx = at ? rd32(d + at + 4 + 44) : 0;                                  // its ThreadContext rva
+    threads_ok = threads_ok && ctx && rd64(d + ctx + 0xF8) == FK_MEM_BASE + 0x110   // Rip
+                 && rd64(d + ctx + 0x98) == FK_MEM_BASE + 0x1200;                   // Rsp
+    check(threads_ok, "minidump: threads, focus first, registers in the context");
+    at = md_stream(d, n, 6, &sz);
+    check(at && rd32(d + at) == 101 && rd32(d + at + 8) == 0xC0000005 && rd64(d + at + 24) == FK_MEM_BASE + 0x110,
+          "minidump: the crash as an access violation");
+    // A minidump lists memory in a MemoryList (readers refuse a Memory64List
+    // without WithFullMemory).
+    check(md_stream(d, n, 9, &sz) == 0, "minidump: no Memory64List");
+    at = md_stream(d, n, 5, &sz);
+    int mem_ok = at && rd32(d + at) >= 1;
+    if (mem_ok) {                                       // each range's bytes are the fake memory's
+        uint32_t nr = rd32(d + at);
+        for (uint32_t k = 0; k < nr && mem_ok; k++) {
+            uint64_t s = rd64(d + at + 4 + 16 * k);
+            uint32_t len = rd32(d + at + 12 + 16 * k), data = rd32(d + at + 16 + 16 * k);
+            for (uint64_t b = 0; b < len && mem_ok; b += 97)
+                mem_ok = data + b < n && d[data + b] == (uint8_t)((s + b - FK_MEM_BASE) * 7);
+        }
+    }
+    check(mem_ok, "minidump: memory ranges hold the target's bytes");
+    at = md_stream(d, n, 7, &sz);
+    check(at && (rd32(d + at) & 0xFFFF) == 9 && !memcmp(d + at + 32, "AuthenticAMD", 12), "minidump: AMD64 system info");
+
+    // Heap: the whole readable mapping.
+    rc = dbg_write_minidump(path, 1, DBG_DUMP_DEFAULT_CAP, 0, NULL, NULL, NULL, err, sizeof(err));
+    f = fopen(path, "rb");
+    n = f ? fread(d, 1, sizeof(d), f) : 0;
+    if (f) fclose(f);
+    at = md_stream(d, n, 9, &sz);
+    check(rc == 0 && md_stream(d, n, 5, &sz) == 0 && at && rd64(d + at) == 1 && rd64(d + at + 16) == FK_MEM_BASE && rd64(d + at + 24) == FK_MEM_SIZE
+          && md_stream(d, n, 6, &sz) == 0, "minidump with heap: the whole mapping, no exception stream");
+    // A cap smaller than the mapping keeps only the stacks and code.
+    struct dbg_dump_range *r = NULL;
+    int nr = 0;
+    uint64_t skipped = 0;
+    rc = dbg_dump_ranges(1, 0x800, &r, &nr, &skipped);
+    check(rc == 0 && nr >= 1 && skipped > 0 && r[0].end - r[0].start < FK_MEM_SIZE, "dump ranges: the cap leaves out a mapping");
+    free(r);
+    remove(path);
+    dbg_detach();
+}
+
+// An ELF core: header, the crash thread's NT_PRSTATUS first (signal,
+// registers), NT_SIGINFO, NT_FILE, and PT_LOADs holding the target's bytes.
+static void t_core(void) {
+    attach();
+    for (int i = 0; i < 3; i++) {
+        uint64_t sp = FK_MEM_BASE + 0x1000 + 0x200 * (uint64_t)i;
+        memcpy(fk.lwp[i].regs + 0xA0, &sp, 8);
+    }
+    for (int i = 0; i < FK_MEM_SIZE; i++) fk.mem[i] = (uint8_t)(i * 7);
+    const char *path = "/tmp/ps5rdbg_test.core";
+    char err[256];
+    struct dbg_dump_exc x = {102, 10 /* FreeBSD SIGBUS */, 1, FK_MEM_BASE + 0x110, 0x1234};
+    int rc = dbg_write_core(path, 0, DBG_DUMP_DEFAULT_CAP, 102, &x, NULL, NULL, err, sizeof(err));
+    FILE *f = fopen(path, "rb");
+    static uint8_t d[1 << 17];
+    size_t n = f ? fread(d, 1, sizeof(d), f) : 0;
+    if (f) fclose(f);
+    check(rc == 0 && n > 64 && !memcmp(d, "\x7f" "ELF", 4) && d[4] == 2 && rd32(d + 16) == (4 | 62 << 16),
+          "core: ELF64 ET_CORE x86-64");
+    uint16_t phnum = (uint16_t)rd32(d + 56);
+    uint64_t note_off = 0, note_sz = 0;
+    int loads_ok = 1, nloads = 0;
+    for (int i = 0; i < phnum && 64 + 56 * (i + 1) <= (int)n; i++) {
+        const uint8_t *ph = d + 64 + 56 * i;
+        if (rd32(ph) == 4) { note_off = rd64(ph + 8); note_sz = rd64(ph + 32); }
+        if (rd32(ph) == 1) {
+            uint64_t off = rd64(ph + 8), va = rd64(ph + 16), len = rd64(ph + 32);
+            nloads++;
+            loads_ok = loads_ok && off % 0x1000 == 0 && va % 0x1000 == 0;
+            for (uint64_t b = 0; b < len && loads_ok; b += 97)
+                loads_ok = off + b < n && d[off + b] == (uint8_t)((va + b - FK_MEM_BASE) * 7);
+        }
+    }
+    check(nloads > 0 && loads_ok, "core: PT_LOADs page-aligned, holding the target's bytes");
+    // Walk the notes.
+    int first_prstatus = 1, prstatus_ok = 0, nprstatus = 0, siginfo_ok = 0, file_ok = 0, xstate = 0;
+    for (uint64_t at = note_off; at + 12 <= note_off + note_sz && at + 12 <= n; ) {
+        uint32_t namesz = rd32(d + at), descsz = rd32(d + at + 4), type = rd32(d + at + 8);
+        const uint8_t *desc = d + at + 12 + ((namesz + 3) & ~3u);
+        if (type == 1) {
+            nprstatus++;
+            if (first_prstatus)
+                prstatus_ok = descsz == 336 && rd32(desc + 32) == 102 && (desc[12] | desc[13] << 8) == 7
+                              && rd64(desc + 112 + 16 * 8) == rd64(fk.lwp[2].regs + 0x88)
+                              && rd64(desc + 112 + 19 * 8) == FK_MEM_BASE + 0x1400
+                              && rd64(desc + 112 + 15 * 8) == ~0ull;
+            first_prstatus = 0;
+        }
+        if (type == 0x53494749) siginfo_ok = rd32(desc) == 7 && rd64(desc + 16) == 0x1234;
+        if (type == 0x46494c45) file_ok = rd64(desc + 8) == 0x1000;
+        if (type == 0x202) xstate = descsz == 832;
+        at += 12 + ((namesz + 3) & ~3u) + ((descsz + 3) & ~3u);
+    }
+    check(prstatus_ok && nprstatus == 3, "core: a prstatus per thread, the crash thread first (SIGBUS as 7, rip, rsp)");
+    check(siginfo_ok && xstate, "core: siginfo of the crash, XSAVE state");
+    struct dbg_module *mods = NULL;
+    int nmod = dbg_modules(dbg_pid(), &mods);
+    free(mods);
+    // The fake kernel has no module list (dbg_modules reads kernel objects):
+    // no NT_FILE then.  With modules it is checked on the console.
+    check(nmod <= 0 && !file_ok, "core: no NT_FILE without modules");
+    remove(path);
     dbg_detach();
 }
 
@@ -845,6 +986,8 @@ int main(void) {
     t_unmapped_needs_both_maps();
     t_dbregs_msrs_zero();
     t_fpu_write();
+    t_minidump();
+    t_core();
     t_thread_events_not_stops();
     t_thread_event_during_step();
     t_thread_exit_bookkeeping();

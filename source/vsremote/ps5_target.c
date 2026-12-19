@@ -21,6 +21,7 @@
 #include "ps5_target.h"
 #include "vr_sys.h"
 #include "dbgcore.h"
+#include "dump.h"
 #include "stackwalk.h"
 
 #include <stdio.h>
@@ -914,6 +915,23 @@ static int t_set_fp(vr_target *t, int pid, int tid, size_t off, const uint8_t *b
     return rc;
 }
 
+static int t_write_dump(vr_target *t, int pid, const char *path, int heap, int tid, const vr_event *exc,
+                        char *why, size_t whylen) {
+    ps5_target *p = P(t);
+    (void)pid;
+    if (!p->attached || dbg_running()) return -1;
+    struct dbg_dump_exc x;
+    if (exc) {
+        x.lwp = exc->tid; x.sig = exc->sig; x.si_code = exc->sig_code;
+        x.ip = exc->ip; x.fault_addr = exc->fault_addr;
+    }
+    dbg_lock();
+    int rc = dbg_write_minidump(path, heap, DBG_DUMP_DEFAULT_CAP, tid > 0 ? tid : 0, exc ? &x : NULL,
+                                NULL, NULL, why, whylen);
+    dbg_unlock();
+    return rc;
+}
+
 static int t_signal_handled(vr_target *t, int pid, int tid, int sig, uint64_t *handler) {
     ps5_target *p = P(t);
     (void)pid;
@@ -1301,7 +1319,7 @@ static const vr_target_ops k_ps5_ops = {
     .terminate = t_terminate, .close = t_close, .modules = t_modules, .threads = t_threads,
     .registers = t_registers, .stack = t_stack, .stack_range = t_stack_range,
     .stack_token = t_stack_token, .read_memory = t_read_memory, .describe = t_describe,
-    .read_memory_prefix = t_read_memory_prefix, .write_memory = t_write_memory, .set_register = t_set_register, .set_fp = t_set_fp, .signal_handled = t_signal_handled, .suspend = t_suspend,
+    .read_memory_prefix = t_read_memory_prefix, .write_memory = t_write_memory, .set_register = t_set_register, .set_fp = t_set_fp, .signal_handled = t_signal_handled, .write_dump = t_write_dump, .suspend = t_suspend,
     .function_start = t_function_start, .resume = t_resume, .stop = t_stop, .step = t_step,
     .poll_event = t_poll_event, .add_breakpoint = t_add_breakpoint,
     .remove_breakpoint = t_remove_breakpoint, .breakpoint_owners = t_breakpoint_owners,
