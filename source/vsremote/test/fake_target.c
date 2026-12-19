@@ -118,6 +118,16 @@ static int ft_registers(vr_target *t, int pid, int tid, vr_regs *r) {
     r->rip = n ? top[0].ip : 0;
     r->rflags = 0x246;
     r->cs = 0x43; r->ss = 0x3B; r->ds = 0x3B; r->es = 0x3B; r->fs = 0x13; r->gs = 0x1B;
+    const uint8_t *fp = F(t)->fp;                     // FP state: what set_fp wrote
+    r->has_fpu = 1;
+    for (int i = 0; i < 8; i++) memcpy(r->st[i], fp + VR_FP_ST0 + 16 * i, 10);
+    r->fctrl = (uint32_t)(fp[0] | fp[1] << 8);
+    r->fstat = (uint32_t)(fp[2] | fp[3] << 8);
+    for (int i = 0; i < 8; i++)
+        if (!(fp[VR_FP_FTW] & (1u << i))) r->ftag |= 3u << (2 * i);
+    memcpy(r->xmm, fp + VR_FP_XMM0, sizeof(r->xmm));
+    memcpy(&r->mxcsr, fp + VR_FP_MXCSR, 4);
+    memcpy(r->ymmh, fp + VR_FP_YMMH0, sizeof(r->ymmh));
     return 0;
 }
 
@@ -173,6 +183,16 @@ static int ft_set_register(vr_target *t, int pid, int tid, int reg, uint64_t val
     f->set_reg = reg;
     f->set_value = value;
     if (reg == VR_RBX) f->rbx_override = value;
+    return 0;
+}
+
+static int ft_set_fp(vr_target *t, int pid, int tid, size_t off, const uint8_t *bytes, size_t n) {
+    fake_target *f = F(t);
+    (void)pid;
+    if (off + n > VR_FP_SIZE) return -1;
+    memcpy(f->fp + off, bytes, n);
+    f->set_tid = tid;
+    f->fp_writes++;
     return 0;
 }
 
@@ -272,7 +292,7 @@ static const vr_target_ops k_fake_ops = {
     .terminate = ft_terminate, .close = ft_close, .modules = ft_modules, .threads = ft_threads,
     .registers = ft_registers, .stack = ft_stack, .stack_range = ft_stack_range,
     .stack_token = ft_stack_token, .read_memory = ft_read_memory, .describe = NULL,
-    .write_memory = ft_write_memory, .set_register = ft_set_register, .suspend = ft_suspend,
+    .write_memory = ft_write_memory, .set_register = ft_set_register, .set_fp = ft_set_fp, .suspend = ft_suspend,
     .function_start = NULL, .resume = ft_resume, .stop = ft_stop, .step = ft_step,
     .poll_event = ft_poll_event, .add_breakpoint = ft_add_bp, .remove_breakpoint = ft_remove_bp,
     .breakpoint_owners = ft_bp_owners, .watchpoint_problem = ft_wp_problem,

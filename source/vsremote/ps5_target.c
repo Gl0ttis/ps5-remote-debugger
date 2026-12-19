@@ -893,6 +893,27 @@ static int t_set_register(vr_target *t, int pid, int tid, int reg, uint64_t valu
     return rc;
 }
 
+// Bytes of the FP image (target.h, VR_FP_*): read the thread's state, patch
+// it, write it back (dbgcore keeps MXCSR within what the CPU accepts).
+static int t_set_fp(vr_target *t, int pid, int tid, size_t off, const uint8_t *bytes, size_t n) {
+    ps5_target *p = P(t);
+    (void)pid;
+    if (!p->attached || dbg_running() || off + n > VR_FP_SIZE || n == 0) return -1;
+    dbg_lock();
+    struct dbg_fpu f;
+    dbg_get_fpu(tid, &f);
+    for (size_t i = 0; i < n; i++) {
+        size_t o = off + i;
+        if (o < VR_FP_YMMH0) f.fx[o] = bytes[i];
+        else f.ymmh[o - VR_FP_YMMH0] = bytes[i];
+    }
+    int rc = dbg_set_fpu(tid, &f);
+    invalidate(p, 0, 0);
+    dbg_unlock();
+    vr_log("  [ps5] thread %#x FP bytes %#zx+%zu written%s", tid, off, n, rc ? ": FAILED" : "");
+    return rc;
+}
+
 static int t_suspend(vr_target *t, int pid, int tid, int delta) {
     ps5_target *p = P(t);
     (void)pid;
@@ -1270,7 +1291,7 @@ static const vr_target_ops k_ps5_ops = {
     .terminate = t_terminate, .close = t_close, .modules = t_modules, .threads = t_threads,
     .registers = t_registers, .stack = t_stack, .stack_range = t_stack_range,
     .stack_token = t_stack_token, .read_memory = t_read_memory, .describe = t_describe,
-    .read_memory_prefix = t_read_memory_prefix, .write_memory = t_write_memory, .set_register = t_set_register, .suspend = t_suspend,
+    .read_memory_prefix = t_read_memory_prefix, .write_memory = t_write_memory, .set_register = t_set_register, .set_fp = t_set_fp, .suspend = t_suspend,
     .function_start = t_function_start, .resume = t_resume, .stop = t_stop, .step = t_step,
     .poll_event = t_poll_event, .add_breakpoint = t_add_breakpoint,
     .remove_breakpoint = t_remove_breakpoint, .breakpoint_owners = t_breakpoint_owners,

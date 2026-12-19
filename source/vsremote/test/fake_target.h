@@ -25,6 +25,8 @@ typedef struct {
     size_t    nwrote;
     int       set_tid, set_reg;
     uint64_t  set_value;
+    uint8_t   fp[VR_FP_SIZE];   // the FP image set_fp writes (registers() reads it back)
+    int       fp_writes;
     struct { int tid, count; } susp[8];
     int       nsusp;
 } fake_target;

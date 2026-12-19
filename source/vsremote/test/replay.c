@@ -635,11 +635,13 @@ static vr_node *leaf_u64(vr_arena *a, const char *name, uint64_t v) {
     return x;
 }
 
+static const char *frame_address_kind = "DkmNativeInstructionAddress";
+
 static vr_node *frame_node(vr_arena *a, const char *name, const vr_uuid *thread, uint64_t ip, uint64_t base) {
     vr_node *f = mk(a, name);
     vr_node *th = add(f, mk(a, "Thread"));
     add(th, leaf_uuid(a, "UniqueId", thread));
-    vr_node *cpu = add(add(add(f, mk(a, "InstructionAddress")), mk(a, "DkmNativeInstructionAddress")), mk(a, "CPUInstruction"));
+    vr_node *cpu = add(add(add(f, mk(a, "InstructionAddress")), mk(a, frame_address_kind)), mk(a, "CPUInstruction"));
     add(cpu, leaf_u64(a, "InstructionPointer", ip));
     add(f, leaf_u64(a, "FrameBase", base));
     vr_uuid id;
@@ -744,6 +746,37 @@ static int check_changes(capture_t *c) {
     r = h_set_register(s, op, &msg);
     reg_ok = reg_ok && r.status == VR_E_NOTIMPL && ft.set_reg == -1;
 
+    // FP/vector registers: each lands at its place in the FP image.
+    struct { int id; const char *v; size_t n; } fpw[] = {
+        {155, "\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10", 16},  // XMM1
+        {370, "AAAAAAAAAAAAAAAABBBBBBBBBBBBBBBB", 32},                                     // YMM2
+        {525, "\x00\x00\x80\x3f", 4},                                                   // YMM3F5 = 1.0f
+        {293, "\x11\x22\x33\x44\x55\x66\x77\x88", 8},                                  // XMM9L
+        {211, "\xc0\x1f\x00\x00", 4},                                                   // MXCSR
+        {128, "\x00\x00\x00\x00\x00\x00\x00\x80\xff\x3f", 10},                          // ST0 = 1.0
+    };
+    memset(ft.fp, 0, sizeof(ft.fp));
+    int fp_ok = 1;
+    frame_address_kind = "DkmUnknownInstructionAddress";      // code outside any module (as VS sent it)
+    for (size_t i = 0; i < sizeof(fpw) / sizeof(fpw[0]); i++) {
+        op = mk(&a, "IDkmRegisterWrite_SetRegisterValue");
+        add(op, frame_node(&a, "StackWalkFrame", &thread, 0x401a30, 0x7ff0100));
+        add(op, leaf_int(&a, "RegisterIndex", fpw[i].id));
+        add(op, leaf_bytes(&a, "Value", fpw[i].v, fpw[i].n));
+        r = h_set_register(s, op, &msg);
+        if (r.status != VR_S_OK) fp_ok = 0;
+    }
+    fp_ok = fp_ok && ft.fp[VR_FP_XMM0 + 16] == 0x01 && ft.fp[VR_FP_XMM0 + 31] == 0x10
+            && ft.fp[VR_FP_XMM0 + 32] == 'A' && ft.fp[VR_FP_XMM0 + 47] == 'A'
+            && ft.fp[VR_FP_YMMH0 + 32] == 'B' && ft.fp[VR_FP_YMMH0 + 47] == 'B'
+            && ft.fp[VR_FP_YMMH0 + 48 + 4 + 3] == 0x3f && ft.fp[VR_FP_YMMH0 + 48 + 3] == 0
+            && ft.fp[VR_FP_XMM0 + 9 * 16] == 0x11 && ft.fp[VR_FP_XMM0 + 9 * 16 + 8] == 0
+            && ft.fp[VR_FP_MXCSR] == 0xc0 && ft.fp[VR_FP_MXCSR + 1] == 0x1f
+            && ft.fp[VR_FP_ST0 + 9] == 0x3f && ft.fp[VR_FP_FTW] == 0x01;
+    frame_address_kind = "DkmNativeInstructionAddress";
+    reg_ok = reg_ok && fp_ok;
+    if (!fp_ok) printf("  FP register writes FAILED\n");
+
     // Set Next Statement
     op = mk(&a, "IDkmRuntimeSetNextStatement_SetNextStatement");
     add(op, frame_node(&a, "Frame", &thread, 0x401a30, 0x7ff0100));
@@ -763,6 +796,99 @@ static int check_changes(capture_t *c) {
     ft.set_reg = -1;
     r = h_execute_query(s, op, &msg);
     sns_ok = sns_ok && r.kind == VR_RES_OUT && ft.set_reg == VR_RIP && ft.set_value == 0x401a1a;
+
+    // A Watch-window edit of one lane, as VS sends it: PushConstant value,
+    // PushConstant byte offset, RegisterRead, SetBytesRegion, RegisterWrite.
+    // XMM1 lane 1 = 456.0f; then YMM1 (read whole from XMM1 + YMM1H) lane 5.
+    struct { int id; const char *val, *off; } lane[] = {
+        {155, "\x00\x00\xe4\x43", "\x04\x00\x00\x00"},
+        {369, "\x00\x00\x80\x3f", "\x14\x00\x00\x00"},
+    };
+    memset(ft.fp, 0, sizeof(ft.fp));
+    int lane_ok = 1;
+    for (int k = 0; k < 2; k++) {
+        op = mk(&a, "IDkmCompiledInspectionQueryProcessor_ExecuteQuery");
+        q = add(add(op, mk(&a, "Query")), mk(&a, "DkmCompiledILInspectionQuery"));
+        pc = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILPushConstant"));
+        add(pc, leaf_bytes(&a, "Value", lane[k].val, 4));
+        pc = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILPushConstant"));
+        add(pc, leaf_bytes(&a, "Value", lane[k].off, 4));
+        vr_node *rr = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILRegisterRead"));
+        add(rr, leaf_int(&a, "RegisterId", lane[k].id));
+        add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILSetBytesRegion"));
+        rw = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILRegisterWrite"));
+        add(rw, leaf_int(&a, "RegisterId", lane[k].id));
+        vr_node *sf = frame_node(&a, "StackFrame", &thread, 0x401a30, 0x7ff0100);
+        add(add(op, mk(&a, "ILContext")), sf);
+        vr_node *fr = add(add(sf, mk(&a, "Registers")), mk(&a, "DkmX64FrameRegisters"));
+        const int ids[2] = {155, 385};                 // XMM1, YMM1H: 0x10.. and 0x20..
+        for (int j = 0; j < 2; j++) {
+            uint8_t v[16];
+            for (int b = 0; b < 16; b++) v[b] = (uint8_t)(0x10 * (j + 1) + b);
+            vr_node *u = add(fr, mk(&a, "UnwoundRegisters"));
+            add(u, leaf_int(&a, "Identifier", ids[j]));
+            add(u, leaf_bytes(&a, "Value", (const char *)v, 16));
+        }
+        r = h_execute_query(s, op, &msg);
+        if (r.kind != VR_RES_OUT) lane_ok = 0;
+        if (k == 0)      // XMM1 = 10 11 12 13 | 00 00 e4 43 | 18 .. (lane 1 replaced)
+            lane_ok = lane_ok && ft.fp[VR_FP_XMM0 + 16 + 3] == 0x13 && ft.fp[VR_FP_XMM0 + 16 + 7] == 0x43
+                      && ft.fp[VR_FP_XMM0 + 16 + 8] == 0x18;
+        else             // YMM1: low half as read, upper = 20 21 22 23 | 00 00 80 3f | 28 ..
+            lane_ok = lane_ok && ft.fp[VR_FP_XMM0 + 16 + 7] == 0x17
+                      && ft.fp[VR_FP_YMMH0 + 16 + 3] == 0x23 && ft.fp[VR_FP_YMMH0 + 16 + 7] == 0x3f
+                      && ft.fp[VR_FP_YMMH0 + 16 + 8] == 0x28;
+    }
+    // Reading a lane for the Watch window, as VS compiles XMM1.m128_f32[2]:
+    // a register pseudo-address, address arithmetic, a memory read through
+    // it; two results (the lane's "address", then its value).  Then an
+    // Int32 -> Float32 conversion (typing 123 into a float).
+    {
+        op = mk(&a, "IDkmCompiledInspectionQueryProcessor_ExecuteQuery");
+        q = add(add(op, mk(&a, "Query")), mk(&a, "DkmCompiledILInspectionQuery"));
+        vr_node *x;
+        x = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILPushRegisterPseudoAddress"));
+        add(x, leaf_int(&a, "RegisterId", 155)); add(x, leaf_int(&a, "ByteOffset", 0));
+        x = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILPushConstant"));
+        add(x, leaf_bytes(&a, "Value", "\x02\0\0\0\0\0\0\0", 8));
+        x = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILPushConstant"));
+        add(x, leaf_bytes(&a, "Value", "\x04\0\0\0\0\0\0\0", 8));
+        x = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILMultiply")); add(x, leaf_int(&a, "Type", 7));
+        x = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILAdd")); add(x, leaf_int(&a, "Type", 7));
+        add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILDuplicateTop"));
+        x = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILSave")); add(x, leaf_int(&a, "Index", 0));
+        x = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILMemoryRead")); add(x, leaf_int(&a, "Size", 4));
+        x = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILLoad")); add(x, leaf_int(&a, "Index", 0));
+        add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILReturnTop"));
+        add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILReturnTop"));
+        x = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILPushConstant"));
+        add(x, leaf_bytes(&a, "Value", "\x7b\0\0\0", 4));
+        x = add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILConvert"));
+        add(x, leaf_int(&a, "OriginalType", 4)); add(x, leaf_int(&a, "TargetType", 8));
+        add(add(q, mk(&a, "Instructions")), mk(&a, "DkmILReturnTop"));
+        vr_node *sf = frame_node(&a, "StackFrame", &thread, 0x401a30, 0x7ff0100);
+        add(add(op, mk(&a, "ILContext")), sf);
+        vr_node *fr = add(add(sf, mk(&a, "Registers")), mk(&a, "DkmX64FrameRegisters"));
+        uint8_t v[16];
+        for (int b = 0; b < 16; b++) v[b] = (uint8_t)(0x10 + b);
+        vr_node *u = add(fr, mk(&a, "UnwoundRegisters"));
+        add(u, leaf_int(&a, "Identifier", 155));
+        add(u, leaf_bytes(&a, "Value", (const char *)v, 16));
+        r = h_execute_query(s, op, &msg);
+        il_ctx *ic = r.kind == VR_RES_OUT ? (il_ctx *)r.ctx : NULL;
+        float f123 = 0;
+        if (ic && ic->nresults == 3) memcpy(&f123, ic->results[2].bytes, 4);
+        int pseudo_ok = ic && ic->nresults == 3
+            && ic->results[0].pseudo && ic->results[0].preg == 155 && ic->results[0].poff == 8
+            && ic->results[0].n == 8 && ic->results[0].bytes[0] == 0x18               // lanes 2-3
+            && !ic->results[1].pseudo && ic->results[1].n == 4 && ic->results[1].bytes[0] == 0x18
+            && ic->results[1].bytes[3] == 0x1b
+            && ic->results[2].n == 4 && f123 == 123.0f;
+        if (!pseudo_ok) printf("  register pseudo-address / float convert FAILED\n");
+        lane_ok = lane_ok && pseudo_ok;
+    }
+    if (!lane_ok) printf("  Watch-window lane edits FAILED\n");
+    reg_ok = reg_ok && lane_ok;
 
     // Freeze / Thaw: Suspend and Resume answer the count before; Get the count.
     op = mk(&a, "IDkmThreadSuspension_Suspend");

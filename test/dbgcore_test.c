@@ -344,6 +344,44 @@ static void t_dbregs_msrs_zero(void) {
     dbg_detach();
 }
 
+// ---- FP / vector registers ----
+
+// A write goes through PT_SETXSTATE: x87/SSE and the YMM upper halves land in
+// the XSAVE image, the components are marked present, the mxcsr_mask and the
+// rest of the kernel's image stay, and a reserved MXCSR bit is dropped.
+static void t_fpu_write(void) {
+    attach();
+    struct fk_lwp *l = &fk.lwp[0];
+    memset(l->xsave, 0, sizeof(l->xsave));
+    *(uint32_t *)(l->xsave + 0x18) = 0x1F80;
+    *(uint32_t *)(l->xsave + 0x1C) = 0xFFBF;            // mxcsr_mask: DAZ not supported
+    memset(l->xsave + 0x1A0, 0x5A, 0x60);                // available bytes: the kernel's
+    *(uint64_t *)(l->xsave + 0x200) = 0;                  // all components in init state
+    struct dbg_fpu f;
+    dbg_get_fpu(l->id, &f);
+    memset(f.fx + 0xA0 + 16, 0x11, 16);                   // xmm1
+    memset(f.ymmh + 16, 0x22, 16);                        // ymm1 upper half
+    *(uint32_t *)(f.fx + 0x18) = 0x1FC0;                  // DAZ (bit 6) is reserved here
+    memset(f.fx + 0x1A0, 0, 0x60);
+    int rc = dbg_set_fpu(l->id, &f);
+    check(rc == 0 && fk.n_setxstate == 1, "fpu: written with PT_SETXSTATE");
+    check(l->xsave[0xA0 + 16] == 0x11 && l->xsave[0xA0 + 31] == 0x11 && l->xsave[0xA0] == 0,
+          "fpu: xmm1 written, xmm0 kept");
+    check(l->xsave[0x240 + 16] == 0x22 && l->xsave[0x240 + 31] == 0x22, "fpu: ymm1 upper half written");
+    check(*(uint32_t *)(l->xsave + 0x18) == 0x1F80, "fpu: a reserved MXCSR bit is dropped");
+    check(*(uint32_t *)(l->xsave + 0x1C) == 0xFFBF && l->xsave[0x1A0] == 0x5A,
+          "fpu: mxcsr_mask and the kernel's reserved bytes kept");
+    check(*(uint64_t *)(l->xsave + 0x200) == 7, "fpu: x87, SSE and AVX marked present");
+
+    // No XSTATE: PT_SETFPREGS (no AVX).
+    fk.no_xstate = 1;
+    memset(f.fx + 0xA0 + 32, 0x33, 16);                   // xmm2
+    rc = dbg_set_fpu(l->id, &f);
+    check(rc == 0 && fk.n_setfp == 1 && l->xsave[0xA0 + 32] == 0x33, "fpu: without XSTATE, PT_SETFPREGS");
+    fk.no_xstate = 0;
+    dbg_detach();
+}
+
 // ---- thread events (PT_LWP_EVENTS) ----
 
 static int log_has(const char *what) { return strstr(fk.log, what) != NULL; }
@@ -806,6 +844,7 @@ int main(void) {
     t_rewind_needs_elevation();
     t_unmapped_needs_both_maps();
     t_dbregs_msrs_zero();
+    t_fpu_write();
     t_thread_events_not_stops();
     t_thread_event_during_step();
     t_thread_exit_bookkeeping();

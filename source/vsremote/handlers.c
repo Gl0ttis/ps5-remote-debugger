@@ -635,7 +635,7 @@ static int write_register(vr_session *s, int tid, int64_t id, const uint8_t *byt
 enum { IL_PUSH, IL_REG_READ, IL_REG_WRITE, IL_CONVERT, IL_CMP_EQ, IL_CMP_NE, IL_CMP_LT, IL_CMP_LE,
        IL_CMP_GT, IL_CMP_GE, IL_ADD, IL_SUB, IL_MUL, IL_DIV, IL_REM, IL_AND, IL_OR, IL_XOR, IL_SHL,
        IL_SHR, IL_NOT, IL_IS_TRUE, IL_IS_FALSE, IL_MEM_READ, IL_JUMP, IL_JUMP_FALSE, IL_JUMP_TRUE,
-       IL_DUP, IL_POP, IL_LOAD, IL_SAVE, IL_RETURN };
+       IL_DUP, IL_POP, IL_LOAD, IL_SAVE, IL_RETURN, IL_SET_BYTES, IL_PUSH_REG_PSEUDO };
 
 static const struct { const char *name; uint8_t op; } k_il_ops[] = {
     {"DkmILPushConstant", IL_PUSH}, {"DkmILRegisterRead", IL_REG_READ},
@@ -650,10 +650,24 @@ static const struct { const char *name; uint8_t op; } k_il_ops[] = {
     {"DkmILIsFalse", IL_IS_FALSE}, {"DkmILMemoryRead", IL_MEM_READ}, {"DkmILJump", IL_JUMP},
     {"DkmILJumpIfFalse", IL_JUMP_FALSE}, {"DkmILJumpIfTrue", IL_JUMP_TRUE},
     {"DkmILDuplicateTop", IL_DUP}, {"DkmILPop", IL_POP}, {"DkmILLoad", IL_LOAD},
-    {"DkmILSave", IL_SAVE}, {"DkmILReturnTop", IL_RETURN},
+    {"DkmILSave", IL_SAVE}, {"DkmILReturnTop", IL_RETURN}, {"DkmILSetBytesRegion", IL_SET_BYTES},
+    {"DkmILPushRegisterPseudoAddress", IL_PUSH_REG_PSEUDO},
 };
 
-typedef struct { vr_uuid source; uint8_t bytes[16]; size_t n; } il_value;
+typedef struct { size_t off, size, src; } fp_piece;
+
+// An IL value.  A register pseudo-address (DkmILPushRegisterPseudoAddress:
+// "the address" of a register, for a part of it such as one vector lane)
+// carries the register and a byte offset; address arithmetic moves the
+// offset and a memory read through it reads the register.
+typedef struct {
+    vr_uuid  source;
+    uint8_t  bytes[VR_IL_BYTES];
+    size_t   n;
+    int      pseudo;
+    int64_t  preg;
+    uint64_t poff;
+} il_value;
 typedef struct { il_value results[8]; int nresults; } il_ctx;
 
 // Register source: the value of CodeView register id, as bytes.  1 = found.
@@ -701,14 +715,15 @@ static int il_compile(vr_node *query, il_ins *prog, int max, int *n) {
             if (in->op == IL_MEM_READ) in->arg = vr_get_int(vr_find(x, "Size"), 0);
             if (in->op == IL_JUMP || in->op == IL_JUMP_FALSE || in->op == IL_JUMP_TRUE) in->arg = vr_get_int(vr_find(x, "Target"), -1);
             if (in->op == IL_LOAD || in->op == IL_SAVE) in->arg = vr_get_int(vr_find(x, "Index"), -1);
+            if (in->op == IL_PUSH_REG_PSEUDO) in->arg2 = vr_get_int(vr_find(x, "ByteOffset"), 0);
             if (in->op == IL_PUSH) {
                 vr_node *v = vr_find(x, "Value");
-                if (!v || v->value.len > 16) return -1;
+                if (!v || v->value.len > VR_IL_BYTES) return -1;
                 in->n = (uint8_t)v->value.len;
                 memcpy(in->bytes, v->value.data, v->value.len);
             }
             if ((in->op >= IL_CMP_EQ && in->op <= IL_IS_FALSE && in->type > 9)
-                || (in->op == IL_CONVERT && (in->type > 7 || in->type2 > 7))
+                || (in->op == IL_CONVERT && (in->type > 9 || in->type2 > 9))
                 || (in->op == IL_MEM_READ && (in->arg <= 0 || in->arg > 16))) {
                 vr_log("  [TODO] IL %s with type %u/%u not supported", x->name, in->type, in->type2);
                 return -1;
@@ -761,7 +776,7 @@ static int il_run(vr_session *s, const il_ins *prog, int n, il_reg_fn reg, void 
         case IL_PUSH:
             if (sp == 16) return -1;
             stack[sp].source = in->id; stack[sp].n = in->n;
-            memset(stack[sp].bytes, 0, 16); memcpy(stack[sp].bytes, in->bytes, in->n);
+            memset(stack[sp].bytes, 0, sizeof(stack[sp].bytes)); memcpy(stack[sp].bytes, in->bytes, in->n);
             sp++;
             break;
         case IL_REG_READ: {
@@ -785,10 +800,25 @@ static int il_run(vr_session *s, const il_ins *prog, int n, il_reg_fn reg, void 
         case IL_CONVERT: {
             size_t ssize, dsize;
             int ssigned, dsigned;
-            if (!sp || !il_type(in->type, &ssize, &ssigned) || !il_type(in->type2, &dsize, &dsigned)) return 1;
-            uint64_t x = (uint64_t)il_int(&stack[sp - 1], in->type);
-            stack[sp - 1].source = in->id;
-            il_set(&stack[sp - 1], x, dsize);
+            int sfl = in->type == 8 || in->type == 9, dfl = in->type2 == 8 || in->type2 == 9;
+            if (!sp || stack[sp - 1].pseudo) return 1;
+            if ((!sfl && !il_type(in->type, &ssize, &ssigned)) || (!dfl && !il_type(in->type2, &dsize, &dsigned)))
+                return 1;
+            il_value *v = &stack[sp - 1];
+            v->source = in->id;
+            if (dfl) {                                       // to Float32 / Float64
+                double d = sfl ? il_dbl(v, in->type)
+                         : ssigned ? (double)il_int(v, in->type) : (double)(uint64_t)il_int(v, in->type);
+                memset(v->bytes, 0, sizeof(v->bytes));
+                if (in->type2 == 8) { float f = (float)d; memcpy(v->bytes, &f, 4); v->n = 4; }
+                else { memcpy(v->bytes, &d, 8); v->n = 8; }
+            } else if (sfl) {                                // to an integer (truncated)
+                double d = il_dbl(v, in->type);
+                uint64_t x = dsigned ? (uint64_t)(int64_t)d : (d <= 0 ? 0 : (uint64_t)d);
+                il_set(v, x, dsize);
+            } else {
+                il_set(v, (uint64_t)il_int(v, in->type), dsize);
+            }
             break;
         }
         case IL_CMP_EQ: case IL_CMP_NE: case IL_CMP_LT: case IL_CMP_LE: case IL_CMP_GT: case IL_CMP_GE:
@@ -796,6 +826,17 @@ static int il_run(vr_session *s, const il_ins *prog, int n, il_reg_fn reg, void 
         case IL_AND: case IL_OR: case IL_XOR: case IL_SHL: case IL_SHR: {
             if (sp < 2) return -1;
             il_value *a = &stack[sp - 2], *b = &stack[sp - 1];
+            if (a->pseudo || b->pseudo) {                    // only offset arithmetic
+                if ((in->op != IL_ADD && in->op != IL_SUB) || (a->pseudo && b->pseudo)
+                    || (b->pseudo && in->op == IL_SUB)) return 1;
+                il_value p = a->pseudo ? *a : *b;
+                uint64_t k = il_u64(a->pseudo ? b : a);
+                p.poff = in->op == IL_ADD ? p.poff + k : p.poff - k;
+                p.source = in->id;
+                sp--;
+                stack[sp - 1] = p;
+                break;
+            }
             size_t size = 8;
             int sgn = 0, fl = in->type == 8 || in->type == 9;
             if (!fl && !il_type(in->type, &size, &sgn)) return 1;
@@ -850,6 +891,18 @@ static int il_run(vr_session *s, const il_ins *prog, int n, il_reg_fn reg, void 
             if (!sp) return -1;
             uint64_t addr = il_u64(&stack[sp - 1]);
             il_value *v = &stack[sp - 1];
+            if (v->pseudo) {                                 // the register's bytes at the offset
+                uint8_t rb[VR_IL_BYTES];
+                size_t len = 0;
+                if (!reg(s, reg_ctx, v->preg, rb, &len) || v->poff > len || (size_t)in->arg > len - v->poff)
+                    return 1;
+                il_value r = {0};
+                memcpy(r.bytes, rb + v->poff, (size_t)in->arg);
+                r.n = (size_t)in->arg;
+                r.source = in->id;
+                *v = r;
+                break;
+            }
             memset(v->bytes, 0, sizeof(v->bytes));
             if (s->target->ops->read_memory(s->target, s->proc.pid, addr, v->bytes, (size_t)in->arg)) return -1;
             v->source = in->id;
@@ -867,6 +920,31 @@ static int il_run(vr_session *s, const il_ins *prog, int n, il_reg_fn reg, void 
                 if (in->arg < 0 || in->arg > n) return -1;
                 pc = (int)in->arg - 1;
             }
+            break;
+        }
+        case IL_PUSH_REG_PSEUDO: {
+            if (sp == 16) return -1;
+            il_value p = {0};
+            p.source = in->id;
+            p.n = 8;
+            p.pseudo = 1;
+            p.preg = in->arg;
+            p.poff = (uint64_t)in->arg2;
+            stack[sp++] = p;
+            break;
+        }
+        case IL_SET_BYTES: {
+            // value, byte offset, target -> the target with the value's bytes
+            // at the offset (VS's edit of part of a register, e.g. one lane).
+            if (sp < 3) return -1;
+            il_value *val = &stack[sp - 3], *off = &stack[sp - 2], *dst = &stack[sp - 1];
+            uint64_t at = il_u64(off);
+            if (at > dst->n || val->n > dst->n - at) return -1;
+            il_value r = *dst;
+            memcpy(r.bytes + at, val->bytes, val->n);
+            r.source = in->id;
+            sp -= 3;
+            stack[sp++] = r;
             break;
         }
         case IL_DUP:
@@ -887,10 +965,20 @@ static int il_run(vr_session *s, const il_ins *prog, int n, il_reg_fn reg, void 
             stack[sp] = locals[in->arg];
             stack[sp++].source = in->id;
             break;
-        case IL_RETURN:
+        case IL_RETURN: {
             if (!sp || out->nresults == 8) return -1;
-            out->results[out->nresults++] = stack[--sp];   // e.g. an lvalue: its address, then its value
+            il_value *v = &stack[--sp];                       // e.g. an lvalue: its address, then its value
+            if (v->pseudo) {                                  // reply: the register's bytes from the offset
+                uint8_t rb[VR_IL_BYTES];
+                size_t len = 0;
+                if (!reg(s, reg_ctx, v->preg, rb, &len) || v->poff > len) return 1;
+                memset(v->bytes, 0, sizeof(v->bytes));
+                memcpy(v->bytes, rb + v->poff, len - v->poff);
+                v->n = len - v->poff;
+            }
+            out->results[out->nresults++] = *v;
             break;
+        }
         }
     }
     return 0;
@@ -904,6 +992,53 @@ static vr_node *frame_register(vr_node *frame_regs, int64_t id) {
     return NULL;
 }
 
+static int cv_fp_pieces(int64_t id, fp_piece p[2]);
+
+// An FP register or part of one (cv_fp_pieces), from an FP image.
+static int fp_read(const uint8_t img[VR_FP_SIZE], int64_t id, uint8_t *out, size_t *n) {
+    fp_piece p[2];
+    int np = cv_fp_pieces(id, p);
+    if (!np) return 0;
+    memset(out, 0, VR_IL_BYTES);
+    size_t len = 0;
+    for (int i = 0; i < np; i++) {
+        memcpy(out + p[i].src, img + p[i].off, p[i].size);
+        if (p[i].src + p[i].size > len) len = p[i].src + p[i].size;
+    }
+    if (id == 136 || id == 137) len = 4;              // CTRL / STAT: sent as 4 bytes
+    *n = len;
+    return 1;
+}
+
+// The FP image from the registers sent with a frame (the full ones: ST0-7,
+// CTRL, STAT, XMM0-15, MXCSR, YMM0H-15H).
+static void fp_image_of_frame(vr_node *frame_regs, uint8_t img[VR_FP_SIZE]) {
+    memset(img, 0, VR_FP_SIZE);
+    for (vr_node *r = frame_regs ? frame_regs->child : NULL; r; r = r->next) {
+        if (strcmp(r->name, "UnwoundRegisters") != 0) continue;
+        int64_t id = vr_get_int(vr_find(r, "Identifier"), -1);
+        vr_node *v = vr_find(r, "Value");
+        fp_piece p[2];
+        if (!v || v->value.kind != VR_V_BYTES) continue;
+        int full = (id >= 128 && id <= 137) || (id >= 154 && id <= 161) || id == 211
+                   || (id >= 252 && id <= 259) || (id >= 384 && id <= 399);
+        if (!full || cv_fp_pieces(id, p) != 1) continue;
+        size_t k = v->value.len < p[0].size ? v->value.len : p[0].size;
+        memcpy(img + p[0].off, v->value.data, k);
+    }
+}
+
+static void fp_image_of_regs(const vr_regs *r, uint8_t img[VR_FP_SIZE]) {
+    memset(img, 0, VR_FP_SIZE);
+    if (!r->has_fpu) return;
+    img[VR_FP_FCW] = (uint8_t)r->fctrl; img[VR_FP_FCW + 1] = (uint8_t)(r->fctrl >> 8);
+    img[VR_FP_FSW] = (uint8_t)r->fstat; img[VR_FP_FSW + 1] = (uint8_t)(r->fstat >> 8);
+    memcpy(img + VR_FP_MXCSR, &r->mxcsr, 4);
+    for (int i = 0; i < 8; i++) memcpy(img + VR_FP_ST0 + 16 * i, r->st[i], 10);
+    memcpy(img + VR_FP_XMM0, r->xmm, sizeof(r->xmm));
+    memcpy(img + VR_FP_YMMH0, r->ymmh, sizeof(r->ymmh));
+}
+
 static int frame_reg(vr_session *s, void *ctx, int64_t id, uint8_t *out, size_t *n) {
     vr_node *frame_regs = (vr_node *)ctx;
     vr_node *v = frame_register(frame_regs, id);
@@ -911,8 +1046,13 @@ static int frame_reg(vr_session *s, void *ctx, int64_t id, uint8_t *out, size_t 
     size_t off = 0, size = 0;
     if (!v && cv_subreg(id, &full, &off, &size)) v = frame_register(frame_regs, full);
     else if (v) size = v->value.len;
-    if (!v || off + size > v->value.len || size > 16) return 0;
-    memset(out, 0, 16);
+    if (!v) {                                          // a part of an FP register, or YMMn
+        uint8_t img[VR_FP_SIZE];
+        fp_image_of_frame(frame_regs, img);
+        return fp_read(img, id, out, n);
+    }
+    if (off + size > v->value.len || size > VR_IL_BYTES) return 0;
+    memset(out, 0, VR_IL_BYTES);
     memcpy(out, v->value.data + off, size);
     *n = size;
     return 1;
@@ -930,8 +1070,12 @@ static int live_reg(vr_session *s, void *ctx, int64_t id, uint8_t *out, size_t *
     if (id >= 328 && id < 328 + VR_NGP) v = r.gp[id - 328];
     else if (id == 33) v = r.rip;
     else if (id == 34) { v = r.rflags; size = 4; }
-    else return 0;
-    memset(out, 0, 16);
+    else {
+        uint8_t img[VR_FP_SIZE];
+        fp_image_of_regs(&r, img);
+        return fp_read(img, id, out, n);
+    }
+    memset(out, 0, VR_IL_BYTES);
     for (size_t i = 0; i < size; i++) out[i] = (uint8_t)(v >> (8 * (off + i)));
     *n = size;
     return 1;
@@ -942,11 +1086,20 @@ static void fill_query(vr_session *s, vr_writer *w, void *ctx) {
     for (int i = 0; i < ic->nresults; i++) {
         vr_w_start(w, "Results");
         vr_w_leaf_uuid(w, "SourceId", ic->results[i].source.b);
-        vr_w_leaf_bytes(w, "ResultBytes", ic->results[i].bytes, ic->results[i].n);
-        vr_w_leaf_bool(w, "IsPseudoAddress", 0);
-        vr_w_null(w, "DereferencedBytes");
-        vr_w_leaf_int(w, "BackingRegisterId", 0);
-        vr_w_leaf_int(w, "BackingRegisterByteOffset", 0);
+        const il_value *v = &ic->results[i];
+        if (v->pseudo) {                                      // as msvsmon: no address bytes
+            vr_w_empty(w, "ResultBytes");
+            vr_w_leaf_bool(w, "IsPseudoAddress", 1);
+            vr_w_leaf_bytes(w, "DereferencedBytes", v->bytes, v->n);
+            vr_w_leaf_int(w, "BackingRegisterId", v->preg);
+            vr_w_leaf_int(w, "BackingRegisterByteOffset", (int64_t)v->poff);
+        } else {
+            vr_w_leaf_bytes(w, "ResultBytes", v->bytes, v->n);
+            vr_w_leaf_bool(w, "IsPseudoAddress", 0);
+            vr_w_null(w, "DereferencedBytes");
+            vr_w_leaf_int(w, "BackingRegisterId", 0);
+            vr_w_leaf_int(w, "BackingRegisterByteOffset", 0);
+        }
         vr_w_end(w, 1);
     }
     vr_w_leaf_int(w, "FailureReason", 0);
@@ -1112,6 +1265,17 @@ static vr_result h_write_memory(vr_session *s, vr_node *op, vr_msg *m) {
     return vr_status(VR_S_OK);
 }
 
+// The instruction pointer of a DkmInstructionAddress, whatever its kind:
+// DkmNativeInstructionAddress inside a module VS knows, and
+// DkmUnknownInstructionAddress elsewhere (e.g. code of an ELF-loader payload).
+static vr_node *address_ip(vr_node *address) {
+    for (vr_node *kind = address ? address->child : NULL; kind; kind = kind->next) {
+        vr_node *ip = vr_path(kind, "CPUInstruction", "InstructionPointer", NULL);
+        if (ip) return ip;
+    }
+    return NULL;
+}
+
 // The thread of a frame VS sends back, if the frame is the top of a recent
 // walk (live registers); -1 otherwise.  VS keeps sending the frame it walked
 // until it walks again (e.g. one write per digit typed), so a frame is
@@ -1120,8 +1284,7 @@ static int top_frame_thread(vr_session *s, vr_node *frame) {
     vr_uuid thread;
     if (vr_get_uuid(vr_path(frame, "Thread", "UniqueId", NULL), &thread)) return -1;
     int tid = vr_thread_tid(s, &thread);
-    uint64_t ip = vr_get_u64(vr_path(frame, "InstructionAddress", "DkmNativeInstructionAddress",
-                                     "CPUInstruction", "InstructionPointer", NULL), 0);
+    uint64_t ip = vr_get_u64(address_ip(vr_find(frame, "InstructionAddress")), 0);
     uint64_t base = vr_get_u64(vr_find(frame, "FrameBase"), 0);
     for (int i = 0; i < s->nthreads; i++)
         if (tid > 0 && s->threads[i].tid == tid && s->threads[i].top_ip == ip && s->threads[i].top_base == base)
@@ -1141,13 +1304,93 @@ static int cv_writable(int64_t id, int *reg, size_t *off, size_t *size) {
     return 1;
 }
 
+// CodeView id of an x87/MMX/SSE/AVX register or a part of one -> where it
+// lives in the FP image (target.h, VR_FP_*): up to two pieces (a YMM register
+// or lane is split between its XMM low half and the upper half), each
+// `size` bytes of the value from `src` on.  0 = not an FP register.
+static int cv_fp_pieces(int64_t id, fp_piece p[2]) {
+#define ONE(o, sz) (p[0] = (fp_piece){(o), (sz), 0}, 1)
+    const size_t X = VR_FP_XMM0, H = VR_FP_YMMH0;
+    int64_t n;
+    if (id >= 128 && id <= 135) return ONE(VR_FP_ST0 + 16 * (size_t)(id - 128), 10);   // ST0-7
+    if (id == 136) return ONE(VR_FP_FCW, 2);                                           // CTRL
+    if (id == 137) return ONE(VR_FP_FSW, 2);                                           // STAT
+    if (id >= 146 && id <= 153) return ONE(VR_FP_ST0 + 16 * (size_t)(id - 146), 8);    // MM0-7
+    if (id >= 236 && id <= 251) {                                                      // MM00-MM71
+        n = (id - 236) / 2;
+        return ONE(VR_FP_ST0 + 16 * (size_t)n + 4 * (size_t)((id - 236) % 2), 4);
+    }
+    if (id == 211) return ONE(VR_FP_MXCSR, 4);                                         // MXCSR
+    if (id >= 154 && id <= 161) return ONE(X + 16 * (size_t)(id - 154), 16);           // XMM0-7
+    if (id >= 252 && id <= 259) return ONE(X + 16 * (size_t)(id - 244), 16);           // XMM8-15
+    if (id >= 162 && id <= 193) return ONE(X + 4 * (size_t)(id - 162), 4);             // XMM0_0-XMM7_3
+    if (id >= 260 && id <= 291) return ONE(X + 128 + 4 * (size_t)(id - 260), 4);       // XMM8_0-XMM15_3
+    for (int k = 0; k < 2; k++) {                                       // L/H halves, as double
+        int64_t lo = k ? 292 : 194, emm = k ? 308 : 220;                // or integer (EMM)
+        size_t base = k ? 8 : 0;
+        if (id >= lo && id < lo + 8) return ONE(X + 16 * (base + (size_t)(id - lo)), 8);
+        if (id >= lo + 8 && id < lo + 16) return ONE(X + 16 * (base + (size_t)(id - lo - 8)) + 8, 8);
+        if (id >= emm && id < emm + 8) return ONE(X + 16 * (base + (size_t)(id - emm)), 8);
+        if (id >= emm + 8 && id < emm + 16) return ONE(X + 16 * (base + (size_t)(id - emm - 8)) + 8, 8);
+    }
+    if (id >= 400 && id <= 431) {                                                      // XMMnIL/IH
+        n = (id - 400) % 16;
+        return ONE(X + 16 * (size_t)n + (id >= 416 ? 8 : 0), 8);
+    }
+    if (id >= 368 && id <= 383) {                                                      // YMM0-15
+        n = id - 368;
+        p[0] = (fp_piece){X + 16 * (size_t)n, 16, 0};
+        p[1] = (fp_piece){H + 16 * (size_t)n, 16, 16};
+        return 2;
+    }
+    if (id >= 384 && id <= 399) return ONE(H + 16 * (size_t)(id - 384), 16);          // YMM0H-15H
+    // YMM lanes: I0-3 (64-bit), F0-7 (float), D0-3 (double); the upper lanes
+    // are in the upper half.
+    size_t lane = 0, per = 0;
+    if (id >= 432 && id <= 495) n = (id - 432) / 4, lane = (size_t)(id - 432) % 4, per = 8;
+    else if (id >= 496 && id <= 623) n = (id - 496) / 8, lane = (size_t)(id - 496) % 8, per = 4;
+    else if (id >= 624 && id <= 687) n = (id - 624) / 4, lane = (size_t)(id - 624) % 4, per = 8;
+    else return 0;
+    size_t at = lane * per;                                             // byte within the 32
+    return ONE((at < 16 ? X : H) + 16 * (size_t)n + at % 16, per);
+#undef ONE
+}
+
+// An FP register write: each piece's bytes into the FP image; writing ST(i)
+// also marks its physical register in use (the abridged tag), as a debugger
+// that loads a value there means it to be one.
+static int write_fp_register(vr_session *s, int tid, int64_t id, const uint8_t *bytes, size_t n) {
+    fp_piece p[2];
+    int np = cv_fp_pieces(id, p);
+    if (!np || !s->target->ops->set_fp) return 1;
+    for (int i = 0; i < np; i++) {
+        uint8_t buf[16] = {0};
+        for (size_t k = 0; k < p[i].size; k++)
+            buf[k] = p[i].src + k < n ? bytes[p[i].src + k] : 0;
+        vr_log("  [EDIT] thread %#x register %lld: %zu FP byte(s) at %#zx", tid, (long long)id, p[i].size, p[i].off);
+        if (s->target->ops->set_fp(s->target, s->proc.pid, tid, p[i].off, buf, p[i].size)) return -1;
+    }
+    if (id >= 128 && id <= 135) {
+        vr_regs r;
+        if (s->target->ops->registers(s->target, s->proc.pid, tid, &r) == 0) {
+            uint8_t tag = 0;
+            for (int i = 0; i < 8; i++)
+                if (((r.ftag >> (2 * i)) & 3) != 3) tag |= (uint8_t)(1u << i);
+            tag |= (uint8_t)(1u << ((((r.fstat >> 11) & 7) + (id - 128)) & 7));
+            if (s->target->ops->set_fp(s->target, s->proc.pid, tid, VR_FP_FTW, &tag, 1)) return -1;
+        }
+    }
+    return 0;
+}
+
 // CodeView register id <- little-endian bytes (merged into the full
 // register for a part such as EAX).  0 = written, 1 = not a writable
 // register, -1 = failed.
 static int write_register(vr_session *s, int tid, int64_t id, const uint8_t *bytes, size_t n) {
     int reg;
     size_t off, size;
-    if (!s->target->ops->set_register || !cv_writable(id, &reg, &off, &size)) return 1;
+    if (!cv_writable(id, &reg, &off, &size)) return write_fp_register(s, tid, id, bytes, n);
+    if (!s->target->ops->set_register) return 1;
     vr_regs regs;
     if (s->target->ops->registers(s->target, s->proc.pid, tid, &regs)) return -1;
     uint64_t v = reg == VR_RIP ? regs.rip : reg == VR_RFLAGS ? regs.rflags : regs.gp[reg];
@@ -1176,8 +1419,7 @@ static vr_result h_set_register(vr_session *s, vr_node *op, vr_msg *m) {
 static vr_result h_set_next_statement(vr_session *s, vr_node *op, vr_msg *m) {
     if (!s->attached || !s->target->ops->set_register) return vr_status(VR_E_FAIL);
     int tid = top_frame_thread(s, vr_find(op, "Frame"));
-    vr_node *ip = vr_path(op, "NewStatement", "DkmNativeInstructionAddress", "CPUInstruction",
-                          "InstructionPointer", NULL);
+    vr_node *ip = address_ip(vr_find(op, "NewStatement"));
     if (tid < 0 || !ip) {
         vr_log("  [EDIT] Set Next Statement: not the top frame of a known thread");
         return vr_status(VR_E_NOTIMPL);
