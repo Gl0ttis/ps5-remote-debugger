@@ -967,6 +967,8 @@ struct gdb_vfile {
     int used;
     int fd;                                        // a dump: host fd
     struct modelf *img;                            // a module: its image
+    uint32_t mtime;                                // the image's stat time (below)
+    char *path;                                    // the module's path
 };
 static struct gdb_vfile gdb_vfiles[GDB_VFILE_MAX];
 
@@ -1052,8 +1054,16 @@ static int gdb_module_exports(void *ctx, modelf_sym_fn fn, void *fn_ctx) {
     return sw_module_exports(&gdb_sw, c->m, fn, fn_ctx);
 }
 
+// An image's stat time: the same for the same process and load address,
+// else different.  GDB reuses a cached file of the same name, size and time,
+// and on a new attach rereads the executable only if its time changed (a
+// relaunched game's executable is the same path at a new address).
+static uint32_t gdb_image_mtime(uint64_t base) {
+    return 0x40000000u | (((uint32_t)dbg_pid() * 2654435761u) ^ (uint32_t)(base >> 12));
+}
+
 // The image of the module at path, or NULL (errno-style code in *e).
-static struct modelf *gdb_module_image(const char *path, int *e) {
+static struct modelf *gdb_module_image(const char *path, int *e, uint32_t *mtime) {
     *e = 2;
     if (!gdb_attached()) return NULL;
     int n = gdb_sw_refresh();
@@ -1081,12 +1091,14 @@ static struct modelf *gdb_module_image(const char *path, int *e) {
         *e = 9999;
         if (!img) return NULL;
         if (modelf_build(&src, img, why, sizeof(why)) != 0) { free(img); return NULL; }
+        *mtime = gdb_image_mtime(m->base);
         return img;
     }
     return NULL;
 }
 
 static void gdb_vfile_release(struct gdb_vfile *v) {
+    free(v->path);
     if (v->img) { modelf_free(v->img); free(v->img); }
     else if (v->used) close(v->fd);
     memset(v, 0, sizeof(*v));
@@ -1137,14 +1149,18 @@ static int gdb_vfile_is_dump(const char *path) {
     return *name && name[0] != '.' && !strchr(name, '/');
 }
 
-// GDB's struct stat for a regular read-only file of size bytes (big endian).
-static int gdb_vfile_send_stat(int fd, uint64_t size) {
+// GDB's struct stat for a regular read-only file (big endian): dev, ino,
+// mode, nlink, uid, gid, rdev (4 bytes each), size, blksize, blocks (8),
+// atime, mtime, ctime (4).
+static int gdb_vfile_send_stat(int fd, uint64_t size, uint32_t mtime) {
     uint8_t st[64];
     memset(st, 0, sizeof(st));
     st[8] = 0x00; st[9] = 0x00; st[10] = 0x81; st[11] = 0x24;   // st_mode 0100444
     st[15] = 1;                                                   // st_nlink
     for (int i = 0; i < 8; i++) st[28 + i] = (uint8_t)(size >> (56 - 8 * i));   // st_size
-    st[43] = 0x10;                                                // st_blksize 4096
+    st[42] = 0x10;                                                // st_blksize 4096
+    for (int k = 52; k < 64; k += 4)                              // atime, mtime, ctime
+        for (int i = 0; i < 4; i++) st[k + i] = (uint8_t)(mtime >> (24 - 8 * i));
     char out[8 + 2 * sizeof(st)];
     int pos = snprintf(out, 8, "F%zx;", sizeof(st));
     for (size_t i = 0; i < sizeof(st); i++) {
@@ -1174,8 +1190,9 @@ static int gdb_handle_vFile(int fd, const char *p) {
             v->fd = h;
         } else {
             int e;
-            v->img = gdb_module_image(path, &e);
+            v->img = gdb_module_image(path, &e, &v->mtime);
             if (!v->img) return gdb_vfile_fail(fd, e);
+            v->path = strdup(path);
         }
         v->used = 1;
         char r[16];
@@ -1225,10 +1242,18 @@ static int gdb_handle_vFile(int fd, const char *p) {
         uint64_t slot = hex_to_u64(p + 6);
         if (slot >= GDB_VFILE_MAX || !gdb_vfiles[slot].used) return gdb_vfile_fail(fd, 9);
         struct gdb_vfile *v = &gdb_vfiles[slot];
-        if (v->img) return gdb_vfile_send_stat(fd, v->img->size);
+        if (v->img) {
+            // The time of what is at that path now, as for a file replaced
+            // on disk: GDB checks a file it keeps open this way.
+            uint32_t now = v->mtime;
+            int n = gdb_attached() && v->path ? gdb_sw_refresh() : 0;
+            for (int i = 0; i < n; i++)
+                if (!strcmp(gdb_dmods[i].path, v->path)) now = gdb_image_mtime(gdb_dmods[i].base);
+            return gdb_vfile_send_stat(fd, v->img->size, now);
+        }
         struct stat st;
         if (fstat(v->fd, &st) != 0) return gdb_vfile_fail(fd, gdb_vfile_errno(errno));
-        return gdb_vfile_send_stat(fd, (uint64_t)st.st_size);
+        return gdb_vfile_send_stat(fd, (uint64_t)st.st_size, (uint32_t)st.st_mtime);
     }
     if (strncmp(p, "close:", 6) == 0) {
         uint64_t slot = hex_to_u64(p + 6);
