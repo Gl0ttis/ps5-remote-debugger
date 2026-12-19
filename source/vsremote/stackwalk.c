@@ -508,6 +508,15 @@ static const char *syscall_name(sw_ctx *c, uint32_t num) {
     return NULL;
 }
 
+int sw_module_exports(sw_ctx *c, const sw_module *m,
+                      void (*fn)(void *ctx, uint64_t off, uint64_t size, const char *name), void *ctx) {
+    const mod_exports *me = module_exports(c, m);
+    if (!me) return -1;
+    for (int i = 0; i < me->nby_off; i++)
+        fn(ctx, me->by_off[i].value, me->by_off[i].size, nid_display(c->names, me->by_off[i].nid));
+    return me->nby_off;
+}
+
 int sw_describe(sw_ctx *c, uint64_t ip, char *out, size_t max) {
     const sw_module *m = sw_module_at(c, ip);
     if (!m) return 0;

@@ -72,4 +72,11 @@ int  sw_names_load(sw_ctx *c, const char *csv_path);
 // A name for the code at ip into out (1), or 0 if none.
 int  sw_describe(sw_ctx *c, uint64_t ip, char *out, size_t max);
 
+// Module m's exports, one per offset (the first exported there), with their
+// display names (NIDs mapped through the database when it is loaded):
+// fn(ctx, offset from the base, size (0: unknown), name).  Returns the count,
+// or -1.
+int  sw_module_exports(sw_ctx *c, const sw_module *m,
+                       void (*fn)(void *ctx, uint64_t off, uint64_t size, const char *name), void *ctx);
+
 #endif

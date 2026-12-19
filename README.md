@@ -43,17 +43,17 @@ versions are untested.
   (GDB `monitor core`) that open with `gdb -c`. With heap they hold the
   process's memory up to 2 GB (see [Dumps](#dumps)).
 - **Inspection:** threads with their names, registers (general purpose, x87,
-  SSE, AVX, fs/gs base), memory, loaded modules; in VS also call stacks for
-  every thread, unwound with the modules' DWARF unwind data.
+  SSE, AVX, fs/gs base), memory, loaded modules, and call stacks for every
+  thread, unwound with the modules' DWARF unwind data.
 - **Changes:** memory; general purpose, x87, SSE and AVX registers; Set
   Next Statement; Freeze/Thaw of threads (VS).
 - **Crashes:** a crash signal stops the debugger; in VS it appears as the
   matching Windows exception, so Exception Settings apply. Only crashes the
   program does not handle stop the debugger: the PS5 delivers a signal the
   program catches straight to its handler, even while debugged.
-- **Function names (optional):** with a NID database on the console, exported
-  functions in call stacks show by name, e.g.
-  `libkernel.sprx!sceKernelUsleep+0x4b`.
+- **Function names:** every function in the modules' unwind tables gets a
+  name, `sub_<offset>` or, with a NID database on the console, the exported
+  function's name, e.g. `libkernel.sprx!sceKernelUsleep+0x4b`.
 
 The full list for Visual Studio, with what is not supported yet, is in
 [source/vsremote/README.md](source/vsremote/README.md).
@@ -97,6 +97,14 @@ $ gdb
   `set $xmm1.v4_float[0] = 42.5`, `set $ymm1.v8_float[5] = 7`,
   `set $mxcsr = 0x1f80`, `set $st0 = 2.5`. Segment registers and fs/gs base
   are read-only.
+- **Backtraces and names:** GDB reads each module from the stub as an ELF
+  built from the process's memory, with the module's unwind tables and a
+  symbol table, so `bt` unwinds through PS5 code and shows names, and
+  `break sceKernelUsleep` works. Attaching to a game takes a few seconds
+  more for this (about 3 s for Astro's Playroom and its 67 modules), and GDB
+  prints a "Reading ... from remote target" line per module. The process's
+  first module (`eboot.bin` for a game) is GDB's executable; the others are
+  its shared libraries.
 - `monitor core [heap] [name]` writes an ELF core of the stopped process on
   the PS5, `monitor dump [heap] [name]` a Windows minidump; `remote get`
   copies either to the PC (see [Dumps](#dumps)).
@@ -158,8 +166,10 @@ the process is stopped.
 
 PS5 libraries export functions by NID, an 11-character hash of the name.
 Copy a `nids.csv` (a header line and at least `nid` and `name` columns) to
-`/data/ps5-remote-debugger/nids.csv` on the console, and call stacks show
-names. Without it, exports show their raw NID. No NID database is shipped.
+`/data/ps5-remote-debugger/nids.csv` on the console, and call stacks (VS and
+GDB) and GDB's symbols show names. Without it, exports show their raw NID.
+Functions that are not exported are named `sub_<offset from the module's
+base>`. No NID database is shipped.
 
 ### Loading a new version
 
@@ -252,6 +262,7 @@ release. Merges to `main` are released by semantic-release from the
 |---|---|
 | `source/dbgcore.c` | the debug session: ptrace, debug registers, breakpoints, stepping, detach |
 | `source/dump.c` | dumps: Windows minidumps and ELF cores of the stopped process |
+| `source/modelf.c` | the ELF images of loaded modules GDB reads: unwind tables and function names |
 | `source/gdbstub.c` | GDB remote protocol server |
 | `source/vsremote/` | Visual Studio remote debugger server |
 | `source/platform.c`, `source/kern_dbreg.c`, `source/vmmap.c`, `source/kernel_locked.c` | the PS5 side: privileges, process memory and memory map, kernel thread state |
