@@ -44,7 +44,9 @@ versions are untested.
 - **Changes:** memory; general purpose, x87, SSE and AVX registers; Set
   Next Statement; Freeze/Thaw of threads (VS).
 - **Crashes:** a crash signal stops the debugger; in VS it appears as the
-  matching Windows exception, so Exception Settings apply.
+  matching Windows exception, so Exception Settings apply. Only crashes the
+  program does not handle stop the debugger: the PS5 delivers a signal the
+  program catches straight to its handler, even while debugged.
 - **Function names (optional):** with a NID database on the console, exported
   functions in call stacks show by name, e.g.
   `libkernel.sprx!sceKernelUsleep+0x4b`.
@@ -83,6 +85,10 @@ $ gdb
   in shared system libraries (`.sprx`): the write gives the debugged process
   its own copy of the page, so other processes are not affected.
 - `watch`, `rwatch` and `awatch` set hardware watchpoints.
+- `monitor signals` shows how each crash signal of the current thread would
+  be handled: by the program's own handler, or by crashing. A signal the
+  program handles never stops GDB on the PS5 (the kernel hands it to the
+  handler even while the program is debugged).
 - Registers can be changed, vector and x87 ones included:
   `set $xmm1.v4_float[0] = 42.5`, `set $ymm1.v8_float[5] = 7`,
   `set $mxcsr = 0x1f80`, `set $st0 = 2.5`. Segment registers and fs/gs base

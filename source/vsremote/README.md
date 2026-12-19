@@ -187,10 +187,16 @@ Win32 exception VS knows for it, so Exception Settings applies:
 | SIGSYS | 0xC000001C Invalid system service |
 
 - Exception Settings apply: "Exception thrown" when the code is set to break
-  when thrown (by default only access violations), else "Unhandled
-  exception" straight away, since the PS5 cannot tell whether the game
-  handles the signal. With neither, the signal goes to the game without
-  stopping.
+  when thrown (by default only access violations), then "Unhandled
+  exception". With neither, the signal goes to the game without stopping.
+- **Only unhandled crashes reach the debugger.** On the PS5 a signal the game
+  catches with its own handler (e.g. a managed runtime's null checks) goes
+  straight to that handler, even while the game is debugged: VS never sees
+  it, and "break when thrown" cannot stop on it. Every crash VS shows is one
+  the game does not handle, and its description says why: "the program has
+  no handler for it", or "the program's handler is blocked in this thread".
+  (If a crash ever arrived for a signal the game does handle, it would be
+  passed on without an "Unhandled exception" stop, as on Windows.)
 - **Continue** passes the signal to the game, as if no debugger were attached:
   its own handler runs, or the game ends, and VS ends the session with the
   crash's code (e.g. 0xC0000005). After moving RIP the signal is not passed
@@ -206,7 +212,6 @@ order of usefulness:
 
 | Feature | What it needs |
 |---|---|
-| **"Unhandled" only when it is.** A crash VS is not set to break on when thrown is reported as unhandled without checking whether the game handles the signal. | Read the game's signal handlers (the kernel's per-process signal actions). |
 | **Saving a dump** (Debug > Save Dump As). | A minidump writer over dbgcore's memory and register access. |
 | **Launching a process** (F5 instead of attach). | Starting a title from the payload; out of scope for now. |
 | **Symbols and source-level debugging**, and return values after Step Out (VS shows them only with symbols). | VS needs PDBs. PS5 modules carry no debug info, so names come from exports only. |

@@ -271,6 +271,45 @@ static void t_fp_regs(void) {
     dbg_detach();
 }
 
+// "monitor signals" (qRcmd): the same signal state VS's "unhandled" uses.
+static int hex_has(const char *reply, const char *text) {
+    char dec[2048]; int n = 0;
+    for (const char *p = reply + 1; p[0] && p[1] && p[0] != '#' && n < (int)sizeof(dec) - 1; p += 2) {
+        unsigned v; sscanf(p, "%2x", &v); dec[n++] = (char)v;
+    }
+    dec[n] = 0;
+    return strstr(dec, text) != NULL;
+}
+
+static void t_monitor_signals(void) {
+    fresh_attached();
+    fk.caught_sigs = 1u << (11 - 1);                         // a SIGSEGV handler
+    fk_find(gdb_cur_thread)->blocked_sigs = 1u << (8 - 1);  // SIGFPE blocked in this thread
+    char out[4096];
+    char cmd[64] = "qRcmd,";
+    bin_to_hex((const uint8_t *)"signals", 7, cmd + 6);
+    cmd[6 + 14] = 0;
+    dispatch(cmd);
+    drain(out, sizeof(out));
+    check(hex_has(out, "SIGSEGV  handled by the program, handler 0x401200"), "monitor signals: a caught signal");
+    check(hex_has(out, "SIGBUS   default action: the process crashes"), "monitor signals: the default action");
+    fk.caught_sigs |= 1u << (8 - 1);
+    dispatch(cmd);
+    drain(out, sizeof(out));
+    check(hex_has(out, "SIGFPE   handler 0x401200 blocked in this thread"), "monitor signals: blocked in the thread");
+    check(dbg_signal_handled(gdb_cur_thread, 11, NULL) == 1 && dbg_signal_handled(gdb_cur_thread, 8, NULL) == 0
+          && dbg_signal_handled(gdb_cur_thread, 10, NULL) == 0, "dbgcore: handled = caught and not blocked");
+    fk.sig_unknown = 1;
+    check(dbg_signal_handled(gdb_cur_thread, 11, NULL) == -1, "dbgcore: unreadable state is unknown");
+    fk.sig_unknown = 0; fk.caught_sigs = 0; fk_find(gdb_cur_thread)->blocked_sigs = 0;
+    bin_to_hex((const uint8_t *)"bogus", 5, cmd + 6);
+    cmd[6 + 10] = 0;
+    dispatch(cmd);
+    drain(out, sizeof(out));
+    check(hex_has(out, "Unknown monitor command"), "monitor: unknown command answered");
+    dbg_detach();
+}
+
 static void t_too_long(void) {
     fresh_attached();
     char buf[16];
@@ -355,7 +394,7 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
     {"failedattach", t_failed_attach}, {"teardown", t_teardown_failed_detach},
     {"unlocked", t_send_unlocked},
     {"mzero", t_m_zero}, {"toolong", t_too_long}, {"forget", t_disconnect_forgets},
-    {"quit", t_quit}, {"fpregs", t_fp_regs},
+    {"quit", t_quit}, {"fpregs", t_fp_regs}, {"monitor", t_monitor_signals},
 };
 
 // No arguments: every test; else the named ones.

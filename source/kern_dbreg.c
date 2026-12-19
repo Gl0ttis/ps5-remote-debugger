@@ -8,6 +8,7 @@
 #include "sdk_shim.h"
 #include "kern_rw_fast.h"
 #include "kern_dbreg.h"
+#include <ps5/kernel.h>
 
 static uint32_t g_fw_cache = 0;
 
@@ -152,5 +153,47 @@ int kern_get_fsgsbase(int pid, int lwpid, void *out16) {
     if (kernel_copyout_fast(kthread + 0x3f8, &pcb_addr, 8) < 0) return 1;
 
     if (kernel_copyout_fast(pcb_addr + 0x40, out16, 16) < 0) return 1;
+    return 0;
+}
+
+// ---- signal disposition (struct proc / struct sigacts / struct thread) ----
+//
+// Offsets of FW 13.20 (kern_sigaction, tdsendsignal), at the start of
+// struct proc / struct thread where FreeBSD 11's layout holds: p_sigacts at
+// proc+0xA8; in struct sigacts ps_sigact[128] at 0, ps_sigignore at 0xC50,
+// ps_sigcatch at 0xC60, ps_refcnt at 0xCA4; td_sigmask at thread+0x3B0.
+// Every read is a field of a known object; the sigacts pointer is checked
+// to be a kernel heap address and the state to be consistent (a caught
+// signal has a function as handler, an uncaught one SIG_DFL or SIG_IGN), so
+// another layout reads as "unknown" instead of as a wrong answer.
+
+static int kheap_ptr(uint64_t p) {
+    uint64_t base = (uint64_t)KERNEL_ADDRESS_TEXT_BASE;
+    return (p >> 47) == 0x1ffff && !(p & 7) && !(p >= base && p < base + 0x6500000ULL);
+}
+
+int kern_get_sigstate(int pid, int lwpid, int sig, struct kern_sigstate *out) {
+    if (sig < 1 || sig > 128 || !out) return 1;
+    intptr_t kproc = kernel_get_proc_fast((pid_t)pid);
+    if (!kproc) return 1;
+    uint64_t ps = 0;
+    if (kernel_copyout_fast(kproc + 0xA8, &ps, 8) < 0 || !kheap_ptr(ps)) return 2;
+    uint32_t refcnt = 0, catchw = 0, ignw = 0;
+    uint64_t handler = 0;
+    size_t w = 4 * (size_t)((sig - 1) / 32);
+    uint32_t bit = 1u << ((sig - 1) % 32);
+    if (kernel_copyout_fast((intptr_t)ps + 0xCA4, &refcnt, 4) < 0
+        || kernel_copyout_fast((intptr_t)ps + 8 * (sig - 1), &handler, 8) < 0
+        || kernel_copyout_fast((intptr_t)ps + 0xC60 + (intptr_t)w, &catchw, 4) < 0
+        || kernel_copyout_fast((intptr_t)ps + 0xC50 + (intptr_t)w, &ignw, 4) < 0) return 3;
+    int caught = (catchw & bit) != 0;
+    if (refcnt == 0 || refcnt > 0x10000 || caught != (handler > 1)) return 4;
+    intptr_t kthread = kern_thread_addr(pid, lwpid);
+    uint32_t maskw = 0;
+    if (!kthread || kernel_copyout_fast(kthread + 0x3B0 + (intptr_t)w, &maskw, 4) < 0) return 5;
+    out->handler = handler;
+    out->caught = caught;
+    out->ignored = (ignw & bit) != 0;
+    out->blocked = (maskw & bit) != 0;
     return 0;
 }

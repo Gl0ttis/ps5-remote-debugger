@@ -1125,14 +1125,25 @@ static int check_conditions(void) {
     // False condition, but a Break All waits for this stop: reported as one.
     r = hit_once(s, &ft, &m, addr, 1);
     int ok_req = r.async_break && !r.resumed;
+    // A fault the game handles (its own SIGSEGV handler, e.g. a managed
+    // runtime's null check): VS not set to break when thrown sees no stop,
+    // and the signal is passed on, as Windows does with a handled exception.
+    ft.handled_sigs = 1u << (11 - 1);
+    m.outlen = 0;
+    int resumes0 = ft.resumes;
+    vr_event fault = {.kind = VR_EV_STOPPED, .tid = 100001, .sig = 11, .reason = VR_STOP_SIGNAL,
+                      .sig_code = 1, .fault_addr = 0x10, .ip = mods[0].base + 0x100};
+    cb_exception(s, &fault, &s->threads[0].id);
+    int ok_handled = m.outlen == 0 && ft.resumes == resumes0 + 1;
+    ft.handled_sigs = 0;
     vr_arena_free(&a);
     vr_arena_free(&msg.arena);
     vr_log_quiet = 0;
-    printf("[5] breakpoint conditions: hit count %d, condition %d, step survives %d, Break All kept %d\n",
-           ok_hc, ok_cond, ok_step, ok_req);
+    printf("[5] breakpoint conditions: hit count %d, condition %d, step survives %d, Break All kept %d; "
+           "handled fault passed on %d\n", ok_hc, ok_cond, ok_step, ok_req, ok_handled);
     vr_session_close(s);
     free(m.out); vr_session_close(s); free(s);
-    return ok_hc && ok_cond && ok_step && ok_req;
+    return ok_hc && ok_cond && ok_step && ok_req && ok_handled;
 }
 
 // n StatusCode replies to the session's callbacks, NMF-framed.
