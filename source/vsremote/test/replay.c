@@ -1045,6 +1045,68 @@ static uint8_t *status_replies(vr_session *s, int n, size_t *len) {
 }
 
 // A whole session on the fake target, VS's side scripted: no captures needed.
+// [6] Modules loaded and unloaded while the target runs (VR_EV_MODULES_CHANGED):
+// an unload with the id the module's Create gave it, a create for the new one,
+// then OnModuleInstancesStabilized, as msvsmon sends them; with captures,
+// each callback's shape must be one real msvsmon sent.
+static int check_module_changes(void) {
+    fake_target ft;
+    fake_target_init(&ft);
+    mem_io m = {NULL, 0, 0, NULL, 0, 0};
+    vr_io io = {&m, mem_recv, mem_send, NULL};
+    vr_session *s = (vr_session *)calloc(1, sizeof(vr_session));
+    vr_session_init(s, &io, &ft.base, 1);
+    s->attached = 1;
+    s->proc.pid = 58;
+    vr_module mods[3];
+    int nm = ft.base.ops->modules(&ft.base, 58, mods, 3);
+    for (int i = 0; i < nm; i++) { s->modules[i].m = mods[i]; vr_random_bytes(s->modules[i].id.b, 16); }
+    s->nmodules = nm;
+    vr_uuid gone = s->modules[2].id;
+
+    size_t rlen = 0;
+    uint8_t *replies = status_replies(s, 3, &rlen);
+    m.in = replies; m.inlen = rlen; m.inpos = 0;
+    ft.swap_module = 1;
+    vr_event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.kind = VR_EV_MODULES_CHANGED;
+    on_target_event(s, &ev);
+
+    env_t *e;
+    int n = split_nmf(m.out, m.outlen, &e);
+    shape_set *mine = (shape_set *)calloc(1, sizeof(shape_set));
+    callback_shapes(e, n, '>', mine);
+    int order = mine->n == 3
+        && !strcmp(mine->op[0], "IDkmModuleInstanceUnloadNotification_OnModuleInstanceUnload")
+        && !strcmp(mine->op[1], "DkmNativeModuleInstance_Create")
+        && !strcmp(mine->op[2], "IDkmDebuggeeStabilizationNotification_OnModuleInstancesStabilized");
+    // The unload names the module by the id its Create gave it.
+    int same_id = 0;
+    for (size_t i = 0; n > 0 && i + 16 <= e[0].len; i++)
+        if (!memcmp(e[0].data + i, gone.b, 16)) same_id = 1;
+    int known = s->nmodules == 3 && !strcmp(s->modules[2].m.name, "libScePngDec.sprx");
+    for (int i = 0; i < s->nmodules; i++)
+        if (!strcmp(s->modules[i].m.name, "libSceLibcInternal.sprx")) known = 0;
+    int real = 1;
+    if (g_real_shapes->n)
+        for (int i = 0; i < mine->n; i++)
+            if (!shape_has(g_real_shapes, mine->op[i], mine->sk[i])) {
+                printf("    %s: DIFFERS from real msvsmon\n%s", mine->op[i], mine->sk[i]);
+                real = 0;
+            }
+    printf("[6] module changes: unload, create, stabilized %d; unload id = create id %d; "
+           "list %d; shapes %s\n", order, same_id, known,
+           g_real_shapes->n ? (real ? "match real msvsmon" : "DIFFER") : "(no captures)");
+    shape_free(mine);
+    free(e);
+    free(replies);
+    free(m.out);
+    s->attached = 0;
+    vr_session_close(s); free(s);
+    return order && same_id && known && real;
+}
+
 static int check_synthetic_session(void) {
     fake_target ft;
     fake_target_init(&ft);
@@ -1139,6 +1201,7 @@ int main(int argc, char **argv) {
         captures_free(caps, n);
     }
     ok &= check_synthetic_session();
+    ok &= check_module_changes();
     ok &= check_conditions();
     shape_free(g_real_shapes);
     printf(ok ? "PASS\n" : "FAIL\n");

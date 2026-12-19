@@ -50,6 +50,7 @@ extern int sceKernelUsleep(unsigned int usec);
 typedef struct {
     uint64_t addr;
     int      hw;
+    int      hook;                  // a module-load hook of ours (plant_loader_hooks)
     vr_uuid  owners[MAX_OWNERS];
     int      nowners;
 } bp_t;
@@ -382,6 +383,63 @@ static void refresh_after_stop(ps5_target *p) {
     refresh_modules(p);
 }
 
+// ---- module loads and unloads while running ------------------------------------
+//
+// The kernel reports no event for them, but every load and unload ends in a
+// system call (dynlib_load_prx 594, dynlib_unload_prx 595) made by a small
+// wrapper in the process's libkernel: "mov rax, N; mov r10, rcx; syscall"
+// (libkernel.sprx in games, libkernel_sys.sprx in system processes).  A
+// hidden software breakpoint right after each syscall stops the target once
+// a module came or went; handle_stop reads the module list then, while the
+// target is stopped, tells VS (VR_EV_MODULES_CHANGED) and resumes.  Software
+// breakpoints in a shared library stay private to the target.  A wrapper
+// that is not found exactly once gets no hook: modules are then still
+// updated at each stop.
+
+#define HOOK_SCAN_MAX 0x40000
+
+static void plant_loader_hooks(ps5_target *p) {
+    const vr_module *lk = NULL;
+    for (int i = 0; i < p->nmods && !lk; i++)
+        if (!strncmp(p->mods[i].name, "libkernel", 9)) lk = &p->mods[i];
+    if (!lk) {
+        vr_log("  [ps5] no libkernel module: module loads are seen at stops");
+        return;
+    }
+    uint64_t len = lk->size < HOOK_SCAN_MAX ? lk->size : HOOK_SCAN_MAX;
+    uint8_t *code = (uint8_t *)malloc((size_t)len);
+    if (!code) return;
+    uint64_t got = dbg_read_mem(lk->base, code, len);
+    uint64_t at[2] = {0, 0};
+    int count[2] = {0, 0};
+    for (uint64_t i = 0; i + 12 <= got; i++) {
+        if (code[i] != 0x48 || code[i + 1] != 0xC7 || code[i + 2] != 0xC0) continue;
+        if (memcmp(code + i + 7, "\x49\x89\xCA\x0F\x05", 5)) continue;
+        uint32_t n;
+        memcpy(&n, code + i + 3, 4);
+        if (n == 594 || n == 595) {
+            count[n - 594]++;
+            at[n - 594] = lk->base + i + 12;     // the instruction after the syscall
+        }
+    }
+    free(code);
+    for (int k = 0; k < 2; k++) {
+        if (count[k] != 1 || p->nbps == MAX_BPS) {
+            vr_log("  [ps5] %s: %d wrappers for system call %d: no module hook",
+                   lk->name, count[k], 594 + k);
+            continue;
+        }
+        bp_t hb;
+        memset(&hb, 0, sizeof(hb));
+        hb.addr = at[k];
+        hb.hook = 1;
+        if (bp_find(p, hb.addr) || plant(&hb) != 0) continue;
+        p->bps[p->nbps++] = hb;
+        vr_log("  [ps5] module %s hook at %#llx (%s)", k ? "unload" : "load",
+               (unsigned long long)hb.addr, lk->name);
+    }
+}
+
 // Turn a dbgcore stop into a VS event (lock held).  report = 0: record the
 // stop (caches, breakpoint positions) without telling VS.  Returns 1 if an
 // event was queued, 0 if the stop was absorbed (target may be running again).
@@ -405,6 +463,7 @@ static int handle_stop(ps5_target *p, const struct dbg_stop *st, int report) {
     p->gen++;
     int tid = st->lwp > 0 ? st->lwp : p->main_tid;
     int stepping = p->step_tid == tid;
+    int saved_step_tid = p->step_tid;
     p->step_tid = 0;
 
     ev.kind = VR_EV_STOPPED;
@@ -423,12 +482,32 @@ static int handle_stop(ps5_target *p, const struct dbg_stop *st, int report) {
     // when resuming.
     if ((ev.reason == VR_STOP_BREAKPOINT || ev.reason == VR_STOP_STEP) && bp_find(p, ev.addr))
         at_bp_set(p, tid, ev.addr);
+    // At a module hook (hit, or stepped onto from the syscall before it): a
+    // module came or went.  The list is read now, while stopped.
+    bp_t *hook = (ev.reason == VR_STOP_BREAKPOINT || ev.reason == VR_STOP_STEP)
+                 ? bp_find(p, ev.addr) : NULL;
+    if (hook && !hook->hook) hook = NULL;
+    if (hook) {
+        refresh_modules(p);
+        vr_event me;
+        memset(&me, 0, sizeof(me));
+        me.kind = VR_EV_MODULES_CHANGED;
+        push_event(p, &me);
+    }
     if (!report) return 0;
+
+    // Only the hook's own hit: not VS's; step off it and go on.  Reported
+    // instead when VS also has a breakpoint there or asked to stop.
+    if (hook && hook->nowners == 0 && ev.reason == VR_STOP_BREAKPOINT && !p->stop_requested) {
+        p->step_tid = saved_step_tid;
+        resume_locked(p);
+        return 0;
+    }
 
     // A hit of a breakpoint VS removed that could not be lifted then: not
     // VS's.  Lift it now if possible, step off it otherwise, and go on.
     bp_t *orphan = ev.reason == VR_STOP_BREAKPOINT ? bp_find(p, ev.addr) : NULL;
-    if (orphan && orphan->nowners == 0 && !p->stop_requested) {
+    if (orphan && orphan->nowners == 0 && !orphan->hook && !p->stop_requested) {
         if (unplant(orphan) == 0) bp_drop(p, orphan);
         resume_locked(p);
         return 0;
@@ -677,6 +756,7 @@ static int t_attach(vr_target *t, int pid) {
         p->pid = pid;
         p->gen++;
         refresh_after_stop(p);
+        plant_loader_hooks(p);
         // Threads created and ended while the target runs are reported to VS
         // as they happen (take_thread_events), not only at the next stop.
         if (dbg_set_thread_events(1) != 0)
@@ -1079,7 +1159,7 @@ static void t_remove_breakpoint(vr_target *t, uint64_t addr, const vr_uuid *owne
                 b->owners[i] = b->owners[--b->nowners];
                 break;
             }
-        if (!b->nowners) {
+        if (!b->nowners && !b->hook) {      // a hook stays, for module loads
             int paused = pause_begin(p);
             // pause_begin may handle a stop: if the target exited, reset()
             // emptied the table and b no longer points at this breakpoint.
