@@ -6,10 +6,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include "modelf.h"
-#include "vsremote/dwarf_unwind.h"
 
 #define MAX_EH_FRAME (64u << 20)     // sanity bound on a module's .eh_frame
 #define SMALL_FUNC   0x40            // the size up to which small_name is asked (wrappers are ~0x20)
+// Above this many unwind-table entries a module gets no "sub_" symbols (and
+// its .eh_frame is not copied to find their ranges): an image must be built
+// well within GDB's 2 s wait for a vFile reply, and its symbols cost the
+// payload ~60 bytes each.  GDB still unwinds through it; exports keep their
+// names.  (Astro's Playroom's executable has 111,484.)
+#define MAX_FUNCS    250000
 
 typedef struct { uint8_t *p; size_t n, cap; int oom; } mbuf;
 
@@ -56,25 +61,52 @@ static int decode(uint8_t enc, const uint8_t *p, uint64_t at, uint64_t hdr, uint
     return n;
 }
 
-// Reads during the build come from copies of the tables, else the target.
-typedef struct {
-    const struct modelf_src *s;
-    uint64_t hdr_addr, ehf_addr;
-    const uint8_t *hdr, *ehf;
-    size_t hdr_len, ehf_len;
-} local_read;
+// The size of an encoded value at p (0: not one this knows).
+static size_t enc_size(uint8_t enc, const uint8_t *p, const uint8_t *end) {
+    switch (enc & 0x0F) {
+    case 0x00: case 0x04: case 0x0C: return 8;
+    case 0x03: case 0x0B: return 4;
+    case 0x02: case 0x0A: return 2;
+    case 0x01: case 0x09: { size_t n = 0; while (p + n < end && (p[n] & 0x80)) n++; return p + n < end ? n + 1 : 0; }
+    default: return 0;
+    }
+}
 
-static int lread(void *ctx, uint64_t addr, void *buf, size_t n) {
-    local_read *l = (local_read *)ctx;
-    if (addr >= l->hdr_addr && addr - l->hdr_addr <= l->hdr_len && n <= l->hdr_len - (addr - l->hdr_addr)) {
-        memcpy(buf, l->hdr + (addr - l->hdr_addr), n);
-        return 0;
+static uint64_t uleb(const uint8_t **p, const uint8_t *end) {
+    uint64_t v = 0;
+    for (int sh = 0; *p < end && sh < 64; sh += 7) {
+        uint8_t c = *(*p)++;
+        v |= (uint64_t)(c & 0x7F) << sh;
+        if (!(c & 0x80)) break;
     }
-    if (addr >= l->ehf_addr && addr - l->ehf_addr <= l->ehf_len && n <= l->ehf_len - (addr - l->ehf_addr)) {
-        memcpy(buf, l->ehf + (addr - l->ehf_addr), n);
-        return 0;
+    return v;
+}
+
+// The FDE pointer encoding of the CIE at off in the .eh_frame copy (its 'R'
+// augmentation; absptr without one), or -1.
+static int cie_encoding(const uint8_t *eh, size_t len, size_t off) {
+    if (off + 9 > len) return -1;
+    uint32_t l;
+    memcpy(&l, eh + off, 4);
+    if (l == 0 || l == 0xFFFFFFFFu || off + 4 + l > len) return -1;
+    const uint8_t *p = eh + off + 8, *end = eh + off + 4 + l;
+    uint8_t version = *p++;
+    const char *aug = (const char *)p;
+    while (p < end && *p) p++;
+    if (p >= end) return -1;
+    p++;
+    uleb(&p, end);                                      // code alignment
+    uleb(&p, end);                                      // data alignment (sleb; skipped alike)
+    if (version == 1) p++; else uleb(&p, end);          // return address register
+    if (aug[0] != 'z') return 0;
+    uleb(&p, end);                                      // augmentation length
+    for (const char *a = aug + 1; *a && p < end; a++) {
+        if (*a == 'R') return *p;
+        if (*a == 'L') p++;
+        else if (*a == 'P') { uint8_t e = *p++; size_t n = enc_size(e, p, end); if (!n) return -1; p += n; }
+        else if (*a != 'S' && *a != 'B') return -1;
     }
-    return l->s->read(l->s->read_ctx, addr, buf, n);
+    return 0;
 }
 
 // ---- symbols ----
@@ -179,25 +211,47 @@ int modelf_build(const struct modelf_src *src, struct modelf *out, char *err, si
             if (end < ehf || end - ehf > MAX_EH_FRAME || ehf < base || end > base + src->size)
                 FAIL(".eh_frame outside the module");
             ehf_len = end - ehf;
-            ehfb = (uint8_t *)malloc(ehf_len ? ehf_len : 1);
-            if (!ehfb) FAIL("out of memory");
-            if (ehf_len && src->read(src->read_ctx, ehf, ehfb, ehf_len) != 0) FAIL("unreadable .eh_frame");
 
-            // A function per table entry, from its FDE.
-            local_read lr = {src, hdr, ehf, hdrb, ehfb, hdr_len, ehf_len};
-            dw_index ix;
-            const char *why = NULL;
-            if (dw_index_init(&ix, lread, &lr, hdr, &why) == 0) {
+            // A function per table entry: its start from the table, its
+            // length from its FDE (pc_begin, then pc_range in the CIE's
+            // encoding).  The CIEs' encodings are cached by offset.
+            if (count <= MAX_FUNCS && ehf_len) {
+                ehfb = (uint8_t *)malloc(ehf_len);
+                if (!ehfb) FAIL("out of memory");
+                if (src->read(src->read_ctx, ehf, ehfb, ehf_len) != 0) FAIL("unreadable .eh_frame");
+                struct { size_t off; int enc; } cie[8];
+                int ncie = 0, next = 0;
                 for (uint64_t i = 0; i < count; i++) {
-                    int32_t loc;
+                    int32_t loc, fo;
                     memcpy(&loc, hdrb + table + 8 * i, 4);
-                    uint64_t pc = hdr + (uint64_t)(int64_t)loc;
-                    dw_fde f;
-                    if (dw_find(&ix, pc, &f, &why) == 1) {
-                        if (f.pc_begin >= base && f.pc_end > f.pc_begin && f.pc_end <= base + src->size)
-                            add_sym(&funcs, f.pc_begin - base, f.pc_end - f.pc_begin, NULL);
-                        dw_fde_free(&f);
+                    memcpy(&fo, hdrb + table + 8 * i + 4, 4);
+                    uint64_t pc = hdr + (uint64_t)(int64_t)loc, fa = hdr + (uint64_t)(int64_t)fo;
+                    if (fa < ehf || fa - ehf + 16 > ehf_len) continue;
+                    size_t off = (size_t)(fa - ehf);
+                    uint32_t l, cp;
+                    memcpy(&l, ehfb + off, 4);
+                    memcpy(&cp, ehfb + off + 4, 4);
+                    if (l == 0 || l == 0xFFFFFFFFu || off + 4 + l > ehf_len || cp > off + 4) continue;
+                    size_t coff = off + 4 - cp;
+                    int enc = -1;
+                    for (int k = 0; k < ncie; k++) if (cie[k].off == coff) enc = cie[k].enc;
+                    if (enc < 0) {
+                        enc = cie_encoding(ehfb, ehf_len, coff);
+                        cie[next].off = coff;
+                        cie[next].enc = enc;
+                        next = (next + 1) % 8;
+                        if (ncie < 8) ncie++;
                     }
+                    uint64_t begin, range;
+                    int n1b;
+                    const uint8_t *q = ehfb + off + 8;
+                    if (enc < 0 || !(n1b = decode((uint8_t)enc, q, ehf + off + 8, hdr, &begin))
+                        || off + 8 + (size_t)n1b + 8 > ehf_len
+                        || !decode((uint8_t)(enc & 0x0F), q + n1b, 0, hdr, &range))
+                        continue;
+                    (void)begin;                                 // the table's start is the same
+                    if (pc >= base && range && pc + range > pc && pc + range <= base + src->size)
+                        add_sym(&funcs, pc - base, range, NULL);
                 }
             }
         }

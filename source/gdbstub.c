@@ -978,6 +978,8 @@ static sw_ctx gdb_sw;
 static sw_module *gdb_swmods;
 static struct dbg_module *gdb_dmods;
 static int gdb_sw_pid, gdb_sw_ready, gdb_sw_names_tried;
+static void *gdb_vm_map;                           // the memory map read with the module list
+static int gdb_vm_map_n;
 
 static int gdb_read_target(void *ctx, uint64_t addr, void *buf, size_t n) {
     (void)ctx;
@@ -1006,8 +1008,11 @@ static void gdb_sw_reset(void) {
     if (gdb_sw_ready) sw_free(&gdb_sw);
     free(gdb_swmods);
     free(gdb_dmods);
+    free(gdb_vm_map);
     gdb_swmods = NULL;
     gdb_dmods = NULL;
+    gdb_vm_map = NULL;
+    gdb_vm_map_n = 0;
     gdb_sw_pid = gdb_sw_ready = gdb_sw_names_tried = 0;
 }
 
@@ -1040,6 +1045,10 @@ static int gdb_sw_refresh(void) {
     gdb_dmods = dm;
     gdb_sw.mods = sm;
     gdb_sw.nmods = n;
+    free(gdb_vm_map);
+    gdb_vm_map = NULL;
+    gdb_vm_map_n = 0;
+    if (sys_proc_vm_map((uint32_t)dbg_pid(), &gdb_vm_map, &gdb_vm_map_n) != 0) { gdb_vm_map = NULL; gdb_vm_map_n = 0; }
     if (!gdb_sw_names_tried) {                     // once per attach: every module's exports, then the csv
         gdb_sw_names_tried = 1;
         if (sw_names_needed(&gdb_sw) > 0) sw_names_load(&gdb_sw, GDB_NIDS_PATH);
@@ -1093,23 +1102,22 @@ static uint32_t gdb_image_mtime(uint64_t base) {
 static struct modelf *gdb_module_image(const char *path, int *e, uint32_t *mtime) {
     *e = 2;
     if (!gdb_attached()) return NULL;
-    int n = gdb_sw_refresh();
+    // The lists read for this process serve while they name the path (GDB
+    // opens every module in a row); one that is new gets them read again.
+    int n = gdb_sw_ready && gdb_sw_pid == dbg_pid() ? gdb_sw.nmods : -1, found = 0;
+    for (int i = 0; i < n && !found; i++) found = !strcmp(gdb_dmods[i].path, path);
+    if (!found) n = gdb_sw_refresh();
     for (int i = 0; i < n; i++) {
         if (strcmp(gdb_dmods[i].path, path) != 0) continue;
         const struct dbg_module *m = &gdb_dmods[i];
         // The executable range, from the memory map.
         uint64_t lo = 0, hi = 0;
-        void *raw = NULL;
-        int nmap = 0;
-        if (sys_proc_vm_map((uint32_t)dbg_pid(), &raw, &nmap) == 0 && raw) {
-            const struct proc_vm_map_entry *v = (const struct proc_vm_map_entry *)raw;
-            for (int k = 0; k < nmap; k++)
-                if ((v[k].prot & 4) && v[k].start >= m->base && v[k].end <= m->base + m->size) {
-                    if (!lo || v[k].start < lo) lo = v[k].start;
-                    if (v[k].end > hi) hi = v[k].end;
-                }
-        }
-        free(raw);
+        const struct proc_vm_map_entry *v = (const struct proc_vm_map_entry *)gdb_vm_map;
+        for (int k = 0; k < gdb_vm_map_n; k++)
+            if ((v[k].prot & 4) && v[k].start >= m->base && v[k].end <= m->base + m->size) {
+                if (!lo || v[k].start < lo) lo = v[k].start;
+                if (v[k].end > hi) hi = v[k].end;
+            }
         struct gdb_exports_ctx ec = {&gdb_swmods[i]};
         // System call wrappers are libkernel's (libkernel.sprx,
         // libkernel_sys.sprx...): only there are small functions checked,

@@ -102,9 +102,13 @@ $ gdb
 - **Backtraces and names:** GDB reads each module from the stub as an ELF
   built from the process's memory, with the module's unwind tables and a
   symbol table, so `bt` unwinds through PS5 code and shows names, and
-  `break sceKernelUsleep` works. Attaching to a game takes a few seconds
-  more for this (about 3 s for Astro's Playroom and its 67 modules), and GDB
-  prints a "Reading ... from remote target" line per module. The process's
+  `break sceKernelUsleep` works. A `syscall:` name needs the address form
+  in `break`: `break *'syscall:_umtx_op'` (GDB reads the colon as a file
+  name). Attaching to a game takes a few seconds more for this (2.5 to 5 s
+  for Astro's Playroom and its 67 modules), and GDB prints a "Reading ...
+  from remote target" line per module. A module with more than 250,000
+  functions gets names only for its exports, so building its symbols cannot
+  keep GDB waiting; unwinding through it still works. The process's
   first module (`eboot.bin` for a game) is GDB's executable; the others are
   its shared libraries.
 - `monitor core [heap] [name]` writes an ELF core of the stopped process on
