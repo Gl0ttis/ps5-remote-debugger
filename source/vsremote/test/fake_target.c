@@ -64,6 +64,11 @@ static int ft_modules(vr_target *t, int pid, vr_module *out, int max) {
     snprintf(out[2].name, sizeof(out[2].name), "libSceLibcInternal.sprx");
     snprintf(out[2].path, sizeof(out[2].path), "/system/common/lib/libSceLibcInternal.sprx");
     out[2].base = 0x0000000800100000ULL; out[2].size = 0x00120000;
+    if (((fake_target *)t)->swap_module) {
+        snprintf(out[2].name, sizeof(out[2].name), "libScePngDec.sprx");
+        snprintf(out[2].path, sizeof(out[2].path), "/system/common/lib/libScePngDec.sprx");
+        out[2].base = 0x0000000800300000ULL; out[2].size = 0x00010000;
+    }
     return 3;
 }
 

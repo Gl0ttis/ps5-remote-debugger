@@ -18,6 +18,7 @@ typedef struct {
     int       nbps, nwps;
     uint64_t  rbx_override;     // tests: change the registers (and so the stack hash)
     int       resumes;          // tests: how often the session resumed the target
+    int       swap_module;      // tests: libSceLibcInternal unloaded, libScePngDec loaded
     // Recorded changes, for the tests.
     uint64_t  wrote_addr;
     uint8_t   wrote[64];

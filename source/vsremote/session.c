@@ -276,9 +276,15 @@ int vr_module_for(vr_session *s, uint64_t ip, vr_module **m, vr_uuid **id) {
     return 0;
 }
 
-static int known_module(vr_session *s, uint64_t base) {
+// A module is the same while its base and path are: one unloaded and
+// another loaded at its base is a different module (a new UniqueId for VS).
+static int same_module(const vr_module *a, const vr_module *b) {
+    return a->base == b->base && !strcmp(a->path, b->path);
+}
+
+static int known_module(vr_session *s, const vr_module *m) {
     for (int i = 0; i < s->nmodules; i++)
-        if (s->modules[i].m.base == base) return 1;
+        if (same_module(&s->modules[i].m, m)) return 1;
     return 0;
 }
 
@@ -587,6 +593,24 @@ static void cb_thread_create(vr_session *s, const vr_thread *t) {
     vr_callback(s, "DkmThread_Create", fill_thread_create, &tc, 1);
 }
 
+static void fill_module_unload(vr_session *s, vr_writer *w, void *ctx) {
+    vr_uuid *id = (vr_uuid *)ctx;
+    vr_w_start(w, "ModuleInstance");
+    vr_w_start(w, "RuntimeInstance"); vr_write_runtime_ref(s, w); vr_w_end(w, 1);
+    vr_w_leaf_uuid(w, "UniqueId", id->b);
+    vr_w_end(w, 1);
+    vr_w_leaf_bool(w, "IsOutOfBand", 0);
+}
+
+// As msvsmon when a module unloads: OnModuleInstanceUnload with the id its
+// Create gave it.
+static void cb_module_unload(vr_session *s, int index) {
+    vr_uuid id = s->modules[index].id;
+    s->modules[index] = s->modules[--s->nmodules];
+    vr_callback(s, "IDkmModuleInstanceUnloadNotification_OnModuleInstanceUnload",
+                fill_module_unload, &id, 1);
+}
+
 typedef struct { vr_uuid id; int exit_code; } exit_ctx;
 
 static void fill_thread_exit(vr_session *s, vr_writer *w, void *ctx) {
@@ -768,6 +792,32 @@ static int main_thread_uuid(vr_session *s, vr_uuid *out) {
 }
 
 // Tell VS about threads and modules that came or went while the target ran.
+// The target's modules against VS's: an unload for each gone, a create for
+// each new.  stabilize: then OnModuleInstancesStabilized, as msvsmon sends
+// after modules load while the process runs.
+static void sync_modules(vr_session *s, int stabilize) {
+    int n;
+    vr_module *mods = snapshot_modules(s, &n);
+    for (int i = 0; i < s->nmodules;) {
+        int live = 0;
+        for (int j = 0; j < n && !live; j++) live = same_module(&mods[j], &s->modules[i].m);
+        if (!live) cb_module_unload(s, i);       // swaps the last entry into i
+        else i++;
+    }
+    int created = 0;
+    for (int j = 0; j < n; j++)
+        if (!known_module(s, &mods[j])) {
+            cb_module_create(s, &mods[j], s->nmodules);
+            created++;
+        }
+    free(mods);
+    if (created && stabilize) {
+        int nm = s->nmodules;
+        vr_callback(s, "IDkmDebuggeeStabilizationNotification_OnModuleInstancesStabilized",
+                    fill_modules_stabilized, &nm, 1);
+    }
+}
+
 static void announce_target_changes(vr_session *s) {
     int n;
     vr_thread *live = snapshot_threads(s, &n);
@@ -782,13 +832,7 @@ static void announce_target_changes(vr_session *s) {
         if (vr_thread_uuid(s, live[j].tid, &tmp)) cb_thread_create(s, &live[j]);
     }
     free(live);
-    if (s->send_modules) {
-        int known = s->nmodules, m;
-        vr_module *mods = snapshot_modules(s, &m);
-        for (int i = 0; i < m; i++)
-            if (!known_module(s, mods[i].base)) cb_module_create(s, &mods[i], known++);
-        free(mods);
-    }
+    if (s->send_modules) sync_modules(s, 0);
 }
 
 // The first VS breakpoint (code or data) a stop with this reason/address hit.
@@ -974,6 +1018,12 @@ static int step_event(vr_session *s, int tid, vr_stop_reason reason, uint64_t ad
 
 static void on_target_event(vr_session *s, const vr_event *ev) {
     if (!s->attached) return;
+    if (ev->kind == VR_EV_MODULES_CHANGED) {
+        // The target loaded or unloaded modules while running (the target
+        // was stopped for its list, and runs again).
+        if (s->send_modules) sync_modules(s, 1);
+        return;
+    }
     if (ev->kind == VR_EV_THREAD_CREATED || ev->kind == VR_EV_THREAD_EXITED) {
         // As msvsmon while the process runs: DkmThread_Create and
         // OnThreadExit as threads come and go (same shapes as at attach and

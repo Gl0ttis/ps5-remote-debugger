@@ -133,6 +133,12 @@ trusted network only.
 
 ## Cautions
 
+- **Attaching Visual Studio during a game's first minute can freeze it.**
+  Right after a game starts it runs extra startup threads for a while (Astro's
+  Playroom: about 80 instead of 48); attaching VS in that phase froze the game
+  in testing, with every version so far. Wait until the game has settled
+  (about a minute in gameplay) before attaching. Under investigation.
+
 - **System processes are attachable.** Stopping one stops what depends on
   it: a stopped SceShellCore freezes the console's UI, a stopped SceSysCore
   stalls most of the system. Keep such stops short and detach when done.
