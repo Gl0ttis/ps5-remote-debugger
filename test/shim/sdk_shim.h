@@ -28,6 +28,7 @@
 #define PT_GETNUMLWPS   14
 #define PT_GETLWPLIST   15
 #define PT_CLEARSTEP    16
+#define PT_SETSTEP      17
 #define PT_SUSPEND      18
 #define PT_RESUME       19
 #define PT_LWP_EVENTS   24

@@ -5,6 +5,11 @@
 //    reported once by wait4 (WNOHANG) while running, then it is stopped;
 //  - PT_CONTINUE/PT_STEP need it stopped (else EBUSY); PT_STEP of a thread
 //    with nothing else queued completes as a TRAP_TRACE stop with DR6.BS;
+//    so does a step armed with PT_SETSTEP at any resume but a PT_CONTINUE
+//    naming that thread (which clears its step);
+//  - as on the PS5: a resume naming a thread clears only that thread's
+//    pending event; the reporter's, if another, is reported again (a resume
+//    naming the process clears it);
 //  - signals sent with kill() are queued and reported once it runs (a
 //    SIGSTOP sent while it is stopped is reported after the next continue;
 //    one sent while it cannot stop stays pending until it can);
@@ -186,6 +191,8 @@ again:
         }
         fk.running = 0;
         fk.last_lwp = e.lwp;
+        fk.last_ev = e;
+        fk.last_ev_pending = 1;
         l->si_valid = 0;
         l->stepping = 0;
         l->pl_flags = e.kind == FK_EV_LWP_BORN ? 0x108 : 0x204;   // + SCX / SCE, as on the console
@@ -195,6 +202,8 @@ again:
     case FK_EV_STOP: {
         fk.running = 0;
         fk.last_lwp = e.lwp;
+        fk.last_ev = e;
+        fk.last_ev_pending = 1;
         struct fk_lwp *l = fk_find(e.lwp);
         if (l) {
             l->pl_flags = 0;
@@ -290,20 +299,38 @@ long ptrace_raw(int op, int id, void *addr, int data) {
             if (fk_rip(fk.lwp[i].id) == fk.watch_rip && fk.lwp[i].si_valid
                 && fk.lwp[i].si_code == FK_TRAP_BRKPT)
                 fk.bad_resumes++;
-        remove_exiting();
         if (!is_pid && !fk_find(id)) { errno = ESRCH; return -1; }
+        // The reporter's event, not cleared by a resume naming another
+        // thread, comes first again (its thread unchanged: rip as it is now).
+        if (fk.last_ev_pending && !is_pid && id != fk.last_ev.lwp && fk_find(fk.last_ev.lwp)
+            && fk.nev < FK_MAX_EV) {
+            struct fk_event e = fk.last_ev;
+            e.rip = 0;
+            e.at = 0;
+            memmove(fk.ev + 1, fk.ev, (size_t)fk.nev * sizeof(e));
+            fk.ev[0] = e;
+            fk.nev++;
+            fk.n_rereported++;
+        }
+        fk.last_ev_pending = 0;
+        remove_exiting();
         l = fk_find(id);
         if (op == PT_STEP) {
             fk.n_step++;
             if (!l) { errno = EINVAL; return -1; }
             l->stepping = 1;
-            int queued = 0;
-            for (int i = 0; i < fk.nev; i++) if (fk.ev[i].at <= fk.now) queued = 1;
-            if (!queued)
-                fk_queue_stop(id, FK_SIGTRAP, FK_TRAP_TRACE, fk_rip(id) + 1, 0x4000);
         } else {
             fk.n_continue++;
+            if (l) l->stepping = 0;                  // PT_CONTINUE clears the named thread's step
         }
+        // Armed steps complete now, unless something else is to be reported.
+        int queued = 0;
+        for (int i = 0; i < fk.nev; i++) if (fk.ev[i].at <= fk.now) queued = 1;
+        for (int i = 0; !queued && i < fk.nlwp; i++)
+            if (fk.lwp[i].stepping && !fk.lwp[i].suspended) {
+                fk_queue_stop(fk.lwp[i].id, FK_SIGTRAP, FK_TRAP_TRACE, fk_rip(fk.lwp[i].id) + 1, 0x4000);
+                break;
+            }
         fk.running = 1;
         return 0;
     case PT_DETACH:
@@ -371,6 +398,7 @@ long ptrace_raw(int op, int id, void *addr, int data) {
     case PT_SUSPEND:  fk.n_suspend++; l->suspended = 1; logf_("SUSPEND(%d)", id); return 0;
     case PT_RESUME:   l->suspended = 0; return 0;
     case PT_CLEARSTEP: l->stepping = 0; return 0;
+    case PT_SETSTEP:   l->stepping = 1; logf_("SETSTEP(%d)", id); return 0;
     }
     errno = EINVAL;
     return -1;

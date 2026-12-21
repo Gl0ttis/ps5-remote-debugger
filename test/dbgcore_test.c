@@ -564,8 +564,9 @@ static void t_thread_event_during_step(void) {
     struct fk_lwp *born = fk_find(200);
     check(got && st.reason == DBG_R_STEP && st.lwp == 100,
           "thread events: a step survives an event (it still ends as a step)");
-    check(strstr(fk.log, "STEP(100,sig 0)") && !strstr(fk.log, "CONT("),
-          "thread events: ... the target is stepped again, not continued");
+    check(strstr(fk.log, "STEP(100,sig 0)") && strstr(fk.log, "CONT(200,sig 0)") && fk.n_step == 1
+          && !fk.n_rereported,
+          "thread events: ... resumed by naming the new thread, the step not repeated");
     check(born && strstr(fk.log, "SUSPEND(200)") && !born->suspended,
           "thread events: ... the thread born during it was held, and released with the others");
     dbg_detach();
@@ -885,6 +886,62 @@ static void t_classify_setrip_fails(void) {
     dbg_detach();
 }
 
+// During a single step, another thread's stale trap is resumed by naming
+// that thread: naming the stepping thread would leave the trap to be
+// reported again (the PS5 kernel clears only the named thread's event), and
+// step the stepping thread once more each time.
+static void t_step_with_stale_trap(void) {
+    attach();
+    uint64_t x = FK_MEM_BASE + 0x600;
+    dbg_set_swbp(x);
+    dbg_clear_swbp(x);                       // retired: a queued hit of it is stale
+    fk_queue_stop(101, FK_SIGTRAP, FK_TRAP_BRKPT, x + 1, 0);
+    uint64_t rip0 = fk_rip(100);
+    fk.n_step = 0;
+    fk.n_rereported = 0;
+    fk.log[0] = 0;
+    dbg_resume(100, 0);
+    struct dbg_stop st;
+    int got = poll_until(&st, 500000);
+    check(got && st.reason == DBG_R_STEP && st.lwp == 100 && fk_rip(100) == rip0 + 1,
+          "step: another thread's stale trap meanwhile, the step still ends after one instruction");
+    check(fk.n_step == 1 && !fk.n_rereported && strstr(fk.log, "CONT(101,sig 0)") && fk_rip(101) == x,
+          "step: ... the stale trap resumed (rewound) by naming its thread, not reported again");
+    dbg_detach();
+}
+
+// A step of a thread other than the one that reported the stop is armed
+// with PT_SETSTEP and resumed by naming the reporter, whose event is then
+// cleared: otherwise it would come back at the next resume (the interrupt's
+// SIGSTOP after "Break All, select another thread, step").
+static void t_step_other_than_reporter(void) {
+    attach();
+    dbg_resume(0, 0);
+    dbg_interrupt();                          // reported by thread 100
+    struct dbg_stop st;
+    int got = poll_until(&st, 500000);
+    int rep = st.lwp;
+    int other = rep == 100 ? 101 : 100;
+    uint64_t rip0 = fk_rip(other);
+    fk.n_rereported = 0;
+    fk.log[0] = 0;
+    dbg_resume(other, 0);
+    int got2 = poll_until(&st, 500000);
+    char want_set[32], want_cont[32];
+    snprintf(want_set, sizeof(want_set), "SETSTEP(%d)", other);
+    snprintf(want_cont, sizeof(want_cont), "CONT(%d,sig 0)", rep);
+    check(got && got2 && st.reason == DBG_R_STEP && st.lwp == other && fk_rip(other) == rip0 + 1
+          && strstr(fk.log, want_set) && strstr(fk.log, want_cont),
+          "step: another thread than the reporter, armed with PT_SETSTEP and resumed by naming the reporter");
+    dbg_resume(0, 0);
+    int got3 = poll_until(&st, 200000);
+    check(!got3 && dbg_running() && !fk.n_rereported,
+          "step: ... the reporter's stop does not come back at the next continue");
+    dbg_interrupt();
+    poll_until(&st, 500000);
+    dbg_detach();
+}
+
 static void t_stale_resume_fails(void) {
     attach();
     uint64_t x = FK_MEM_BASE + 0x600;
@@ -981,6 +1038,8 @@ int main(void) {
     t_exports_handle_missing();
     t_classify_setrip_fails();
     t_stale_resume_fails();
+    t_step_with_stale_trap();
+    t_step_other_than_reporter();
     t_drain_kill_fails();
     t_rewind_needs_elevation();
     t_unmapped_needs_both_maps();

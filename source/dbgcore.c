@@ -47,6 +47,7 @@ static int      s_running;
 static int      s_interrupted;
 static int      s_stale_sigstop;   // our SIGSTOP lost the race to another stop
 static int      s_step_lwp;        // the running resume: 0 continue, else step
+static int      s_reporter;        // while stopped: the thread that reported the stop
 static int      s_stop_signal;
 static uint64_t s_stop_dr6;
 static struct swbp_slot   s_bps[DBG_MAX_SWBP];
@@ -149,6 +150,7 @@ void dbg_reset(void) {
     s_interrupted = 0;
     s_stale_sigstop = 0;
     s_step_lwp = 0;
+    s_reporter = 0;
     s_thread_events = 0;
     s_tev_head = s_tev_n = s_tev_lost = 0;
     s_stop_signal = 0;
@@ -606,16 +608,52 @@ static void resume_others(int process_alive) {
 
 // sig: delivered to sig_lwp (PT_CONTINUE/PT_STEP name the thread then; the
 // whole process still resumes).
+//
+// A resume that names a thread clears only that thread's pending event on
+// this kernel (one that names the process clears the reporter's).  Stepping
+// a thread other than the one that reported the stop would leave the
+// reporter's event to be reported again at the next resume (an interrupt's
+// SIGSTOP after "Break All, select another thread, step").  So that step is
+// armed with PT_SETSTEP and the process resumed by naming the reporter;
+// PT_CONTINUE clears the single step of the thread it names only.
 static long ptrace_resume_sig(int step_lwp, int sig, int sig_lwp) {
     struct elev_state es;
     if (elev_save_and_set(&es) != 0) return -1;
-    int id = step_lwp ? step_lwp : sig && sig_lwp ? sig_lwp : s_pid;
-    long rc = ptrace_raw(step_lwp ? PT_STEP : PT_CONTINUE, id, (void *)1, sig);
+    long rc;
+    int rep = s_reporter;
+    if (step_lwp && rep > 0 && rep != step_lwp && (!sig || sig_lwp == rep)) {
+        rc = ptrace_raw(PT_SETSTEP, step_lwp, NULL, 0);
+        if (rc != -1) {
+            rc = ptrace_raw(PT_CONTINUE, rep, (void *)1, sig);
+            if (rc == -1) ptrace_raw(PT_CLEARSTEP, step_lwp, NULL, 0);
+        }
+    } else {
+        int id = step_lwp ? step_lwp : sig && sig_lwp ? sig_lwp : s_pid;
+        rc = ptrace_raw(step_lwp ? PT_STEP : PT_CONTINUE, id, (void *)1, sig);
+    }
     elev_restore(&es);
+    if (rc != -1) s_reporter = 0;
     return rc;
 }
 
 static long ptrace_resume(int step_lwp) { return ptrace_resume_sig(step_lwp, 0, 0); }
+
+// Resume after a stop the front end does not see (a stale trap, a thread
+// event, a late SIGSTOP), reported by thread reporter.  During a single step
+// another thread's stop is resumed by naming that thread (see
+// ptrace_resume_sig): naming the stepping thread would leave the event to be
+// reported again, and step the stepping thread one more instruction each
+// time.  Its single step stays armed: PT_CONTINUE clears only the named
+// thread's.
+static long resume_swallowed(int reporter) {
+    if (!s_step_lwp || reporter <= 0 || reporter == s_step_lwp) return ptrace_resume(s_step_lwp);
+    struct elev_state es;
+    if (elev_save_and_set(&es) != 0) return -1;
+    long rc = ptrace_raw(PT_CONTINUE, reporter, (void *)1, 0);
+    elev_restore(&es);
+    if (rc != -1) s_reporter = 0;
+    return rc;
+}
 
 // A frozen thread stepped on its own: suspended again once the step stops.
 static void refreeze_step_thread(void) {
@@ -884,11 +922,12 @@ int dbg_poll(struct dbg_stop *out) {
     }
     if ((status & 0xFF) == 0x7F) {            // WIFSTOPPED
         int sig = (status >> 8) & 0xFF;
+        s_reporter = dbg_stopped_thread();
         if (sig == SIGSTOP_NUM && s_stale_sigstop && !s_interrupted) {
             // The SIGSTOP of an interrupt that lost the race to another stop,
             // delivered now: swallow it and redo the resume.
             s_stale_sigstop = 0;
-            if (ptrace_resume(s_step_lwp) != -1) return 0;
+            if (resume_swallowed(s_reporter) != -1) return 0;
         }
         if (sig == 5 && s_thread_events) {
             int lwp = 0;
@@ -896,7 +935,7 @@ int dbg_poll(struct dbg_stop *out) {
             if (ev) {
                 // Not a stop for the front end: record it and let the target
                 // go on as it was.  Only if that resume fails is it reported.
-                if (on_thread_event(lwp, ev == 1) == 0 && ptrace_resume(s_step_lwp) != -1)
+                if (on_thread_event(lwp, ev == 1) == 0 && resume_swallowed(lwp) != -1)
                     return 0;
                 out->kind = DBG_STOPPED;
                 out->lwp = dbg_first_thread();
@@ -916,7 +955,7 @@ int dbg_poll(struct dbg_stop *out) {
             capture_dr6(out->lwp);
             out->dr6 = s_stop_dr6;
             if (classify_trap(out)) {         // stale: resume it
-                if (ptrace_resume(s_step_lwp) != -1) return 0;
+                if (resume_swallowed(out->lwp) != -1) return 0;
                 out->reason = DBG_R_TRAP;     // could not: report it as it is
             }
         } else {
@@ -1049,6 +1088,7 @@ int dbg_attach(int owner, int pid) {
     }
     s_running = 0;
     s_interrupted = 0;
+    s_reporter = dbg_stopped_thread();
     // Another signal was reported first: the attach's SIGSTOP follows at the
     // next resume, and must not be reported as a stop of its own.
     if (((status >> 8) & 0xFF) != SIGSTOP_NUM) s_stale_sigstop = 1;
@@ -1135,6 +1175,7 @@ static int reap_if_gone(int pid) {
     if (rc == 0) return 0;
     if ((status & 0xFF) == 0x7F) {            // a stop: alive
         s_running = 0;
+        s_reporter = dbg_stopped_thread();
         return REAP_STOPPED;
     }
     return 1;                                 // an exit status
