@@ -860,6 +860,32 @@ static int gdb_monitor_signals(int fd) {
     return gdb_monitor_reply(fd, out);
 }
 
+// "monitor modules": list every loaded module with its text base address.
+static int gdb_monitor_modules(int fd) {
+    if (!gdb_attached()) return gdb_monitor_reply(fd, "Not attached.\n");
+    struct dbg_module *mods;
+    int n = dbg_modules(dbg_pid(), &mods);
+    if (n < 0) return gdb_monitor_reply(fd, "Failed to read modules.\n");
+    if (n == 0) { free(mods); return gdb_monitor_reply(fd, "No modules.\n"); }
+    // Upper bound: 18 hex digits + 2 spaces + 256 path + newline + NUL per mod.
+    size_t cap = (size_t)n * 280 + 1;
+    char *out = (char *)malloc(cap);
+    if (!out) { free(mods); return gdb_send_error(fd, 1); }
+    int len = 0;
+    for (int i = 0; i < n; i++) {
+        const char *name = mods[i].path;
+        const char *slash = strrchr(name, '/');
+        if (slash) name = slash + 1;
+        len += snprintf(out + len, cap - (size_t)len,
+                        "0x%016llx  %s\n",
+                        (unsigned long long)mods[i].base, name);
+    }
+    free(mods);
+    int rc = gdb_monitor_reply(fd, out);
+    free(out);
+    return rc;
+}
+
 // "monitor dump [heap] [name]": a Windows minidump of the stopped process
 // (the one Visual Studio's Save Dump As writes) under gdb_dump_dir, to fetch
 // by FTP and open in Visual Studio or WinDbg.  Progress lines are sent as the
@@ -1328,11 +1354,13 @@ static int gdb_handle_qRcmd(int fd, const char *hexcmd) {
     if (n < 0) return gdb_send_error(fd, 1);
     cmd[n] = '\0';
     if (strcmp(cmd, "signals") == 0) return gdb_monitor_signals(fd);
+    if (strcmp(cmd, "modules") == 0) return gdb_monitor_modules(fd);
     if (strcmp(cmd, "dump") == 0 || strncmp(cmd, "dump ", 5) == 0) return gdb_monitor_dump(fd, cmd + 4, 0);
     if (strcmp(cmd, "core") == 0 || strncmp(cmd, "core ", 5) == 0) return gdb_monitor_dump(fd, cmd + 4, 1);
     if (strcmp(cmd, "help") == 0)
         return gdb_monitor_reply(fd, "monitor signals              how each crash signal of the current thread"
                                      " would be handled (the program's handler, or a crash)\n"
+                                     "monitor modules              list loaded modules with text base addresses\n"
                                      "monitor dump [heap] [name]   write a Windows minidump of the stopped process"
                                      " on the PS5 (" "/data/ps5-remote-debugger/dumps), with its memory if heap\n"
                                      "monitor core [heap] [name]   the same as an ELF core for gdb -c\n"
