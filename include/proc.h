@@ -44,3 +44,5 @@ int  proc_ptwalk_augment(uint32_t pid, struct proc_vm_map_entry *v, int v_count,
                          struct proc_vm_map_entry **out_buf, int *out_count);
 // The physical address of a process's virtual address (vmmap.c).  0 on success.
 int  proc_vtophys(uint32_t pid, uint64_t va, uint64_t *phys);
+// Record the sigtramp_alias XOM range (vmmap.c, FW 14.00+).
+void xom_sigtramp_record(uint32_t pid, uint64_t start, uint64_t end);

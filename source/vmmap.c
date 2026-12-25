@@ -20,6 +20,7 @@
 #include "sdk_shim.h"
 #include "proc.h"
 #include "kern_rw_fast.h"
+#include "kern_dbreg.h"
 
 // ---- VM map entries ----
 
@@ -75,17 +76,28 @@ int sys_proc_vm_map(uint32_t pid, void **out_maps, int *out_count) {
             return 1;
         }
 
-        *(uint64_t *)(out_p + 0x20) = *(uint64_t *)(entry_buf + 0x20);
-        *(uint64_t *)(out_p + 0x28) = *(uint64_t *)(entry_buf + 0x28);
+        uint64_t map_start = *(uint64_t *)(entry_buf + 0x20);
+        uint64_t map_end   = *(uint64_t *)(entry_buf + 0x28);
+        *(uint64_t *)(out_p + 0x20) = map_start;
+        *(uint64_t *)(out_p + 0x28) = map_end;
         *(uint64_t *)(out_p + 0x30) = *(uint64_t *)(entry_buf + 0x58);
+
+        memcpy(out_p, entry_buf + 0x142 + (uintptr_t)vmmap_name_adj, 0x20);
 
         uint8_t raw_prot = entry_buf[0x64];
         uint8_t prot_byte = raw_prot & 0x0F;
-        if (prot_byte == 4) prot_byte = 5;
+        // FW 14.00+ maps sigtramp_alias as execute-only; reading its HV-
+        // enforced XOM physical page via the DMAP resets the SoC.  Keep it
+        // at prot=4 so nothing tries to read it.
+        int is_xom = fw_hwdbg_unsupported()
+                  && prot_byte == 4
+                  && memcmp(out_p, "sigtramp_alias", 14) == 0;
+        if (is_xom)
+            xom_sigtramp_record(pid, map_start, map_end);
+        else if (prot_byte == 4)
+            prot_byte = 5;
         // The high bits (GPU read/write and more) mark direct memory.
         *(uint16_t *)(out_p + 0x38) = (uint16_t)(prot_byte | ((raw_prot & 0xF0) ? PROC_VM_DIRECT : 0));
-
-        memcpy(out_p, entry_buf + 0x142 + (uintptr_t)vmmap_name_adj, 0x20);
 
         cur_entry = *(intptr_t *)(entry_buf + 8);
         out_p += sizeof(struct proc_vm_map_entry);
@@ -119,6 +131,30 @@ static volatile uint64_t g_ptw_gt = 0x5E7C0DE5E7C0DE71ULL;
 static int      g_ptw_state    = 0;
 static uint64_t g_ptw_dmap     = 0;
 static uint64_t g_ptw_pmap_off = 0;
+
+// FW 14.00+ sigtramp_alias XOM guard: the physical page backing the HV-
+// enforced execute-only mapping must never be read through the DMAP.
+static uint64_t g_xom_phys     = 0;
+static uint64_t g_xom_len      = 0;
+int proc_vtophys(uint32_t pid, uint64_t va, uint64_t *phys);
+
+void xom_sigtramp_record(uint32_t pid, uint64_t start, uint64_t end) {
+    if (g_xom_phys || g_ptw_state != 1 || end <= start) return;
+    uint64_t phys = 0;
+    if (proc_vtophys(pid, start, &phys) == 0 && phys) {
+        g_xom_phys = phys & ~0x3FFFULL;
+        g_xom_len  = end - start;
+        if (g_xom_len < 0x4000) g_xom_len = 0x4000;
+        klog_printf("[ps5rdbg] xom sigtramp guard phys=0x%llx len=0x%llx\n",
+                    (unsigned long long)g_xom_phys, (unsigned long long)g_xom_len);
+    }
+}
+
+static int xom_phys_overlaps(uint64_t phys, uint64_t len) {
+    if (!g_xom_phys || !len) return 0;
+    uint64_t a_end = phys + len, b_end = g_xom_phys + g_xom_len;
+    return phys < b_end && g_xom_phys < a_end;
+}
 
 static uint64_t ptw_vtophys(uint64_t dmap, uint64_t cr3, uint64_t va) {
     uint64_t table = cr3 & PTW_PHYS_MASK;
@@ -305,6 +341,7 @@ static int ptw_enumerate(uint64_t cr3,
                 for (int m = 0; m < 512 && c.n < PTW_MAX_ENTRIES; m++) {
                     uint64_t e1  = pt[m];
                     if (!(e1 & PTW_PTE_PRESENT)) continue;
+                    if (xom_phys_overlaps(e1 & PTW_PHYS_MASK, 0x1000)) continue;
                     uint64_t va1 = va2 | ((uint64_t)m << 12);
                     ptw_coal_emit(&c, va1, va1 + 0x1000, e1);
                 }

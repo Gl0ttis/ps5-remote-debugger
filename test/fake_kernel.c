@@ -449,6 +449,8 @@ int sys_proc_vm_map(uint32_t pid, void **out_maps, int *out_count) {
 }
 
 // The VM map plus an "(aux)" region over the fake memory when aux_covers.
+void xom_sigtramp_record(uint32_t pid, uint64_t start, uint64_t end) { (void)pid; (void)start; (void)end; }
+
 int proc_ptwalk_augment(uint32_t pid, struct proc_vm_map_entry *v, int v_count,
                         struct proc_vm_map_entry **out_buf, int *out_count) {
     *out_buf = NULL;
@@ -472,6 +474,7 @@ int proc_ptwalk_augment(uint32_t pid, struct proc_vm_map_entry *v, int v_count,
 // ---- kernel reads ----
 
 bool fw_uses_kernel_dbreg_path(void) { return fk.kern_path != 0; }
+bool fw_hwdbg_unsupported(void) { return 0; }
 
 int kern_get_dbregs(int pid, int lwpid, void *buf) {
     struct fk_lwp *l = fk_find(lwpid);
