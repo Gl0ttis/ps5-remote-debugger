@@ -16,6 +16,7 @@
 extern void    *g_proc_rw_mutex;
 
 extern bool fw_uses_kernel_dbreg_path(void);
+extern bool fw_hwdbg_unsupported(void);
 extern int  kern_get_fpregs(int pid, int lwpid, void *fpu_buf);
 extern int  kern_get_dbregs(int pid, int lwpid, void *dbreg_buf);
 extern int  kern_set_dbregs(int pid, int lwpid, void *dbreg_buf);
@@ -467,6 +468,7 @@ static void build_dbregs(uint8_t *dbregs) {
 }
 
 static int sync_dbregs(void) {
+    if (fw_hwdbg_unsupported()) return -1;
     uint8_t dbregs[DBREG_BLOB_SIZE];
     build_dbregs(dbregs);
     int enable = (((uint64_t *)dbregs)[7] & 0xFF) != 0;
@@ -561,7 +563,7 @@ static void capture_dr6(int lwp) {
         if (ptrace_elev(PT_GETDBREGS, lwp, db, 0) != 0) return;
     }
     s_stop_dr6 = ((uint64_t *)db)[6];
-    if (s_stop_dr6 & 0x400F) {
+    if ((s_stop_dr6 & 0x400F) && !fw_hwdbg_unsupported()) {
         build_dbregs(db);                       // our DR0-3/DR7, DR6 = 0
         ptrace_elev(PT_SETDBREGS, lwp, db, 0);
     }

@@ -12,13 +12,24 @@
 
 static uint32_t g_fw_cache = 0;
 
-bool fw_uses_kernel_dbreg_path(void) {
+static uint32_t fw_cached(void) {
     uint32_t fw = g_fw_cache;
     if (fw == 0) {
         fw = kernel_get_fw_version();
         g_fw_cache = fw;
     }
-    switch (fw & 0xffff0000u) {
+    return fw;
+}
+
+// On FW 14.xx the Sony hypervisor intercepts DR loads in cpu_switch whenever
+// PCB_DBREGS is set, faulting the AMD DR-mask MSRs and panicking the kernel.
+// Hardware debug registers must never be written on these firmwares.
+bool fw_hwdbg_unsupported(void) {
+    return (fw_cached() & 0xffff0000u) >= 0x14000000u;
+}
+
+bool fw_uses_kernel_dbreg_path(void) {
+    switch (fw_cached() & 0xffff0000u) {
     case 0x3000000u: case 0x3100000u: case 0x3200000u: case 0x3210000u:                 /* 3.00 3.10 3.20 3.21 */
     case 0x4000000u: case 0x4020000u: case 0x4030000u: case 0x4500000u: case 0x4510000u: /* 4.00 4.02 4.03 4.50 4.51 */
     case 0x5000000u: case 0x5020000u: case 0x5100000u: case 0x5500000u:                  /* 5.00 5.02 5.10 5.50 */
@@ -100,6 +111,7 @@ int kern_get_dbregs(int pid, int lwpid, void *dbreg_buf) {
 }
 
 int kern_set_dbregs(int pid, int lwpid, void *dbreg_buf) {
+    if (fw_hwdbg_unsupported()) return 1;
     if (pid == 0)        return 1;
     if (!dbreg_buf)      return 1;
 

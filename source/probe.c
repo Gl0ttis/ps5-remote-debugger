@@ -219,7 +219,7 @@ static void probe(void) {
     errno = 0;
     long prc = ptrace_elev(PT_GETDBREGS, lwp, &pdbs, 0);
     say("PT_GETDBREGS: rc %ld errno %d dr7 %#lx", prc, errno, (unsigned long)pdb[7]);
-    if (prc == 0) {
+    if (prc == 0 && !fw_hwdbg_unsupported()) {
         errno = 0;
         long src = ptrace_elev(PT_SETDBREGS, lwp, &pdbs, 0);
         say("PT_SETDBREGS (same values): rc %ld errno %d", src, errno);
